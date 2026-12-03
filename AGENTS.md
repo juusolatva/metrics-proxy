@@ -13,11 +13,22 @@ It forwards requests, inspects responses for inference metrics (model,
 tokens, tokens/s, time to first token, duration), keeps aggregates in memory,
 prints one line per query and optionally appends rows to a CSV file.
 
-All code is in `package main`: `main.go`, `main_test.go` and `fuzz_test.go`.
-The only dependency is `go.yaml.in/yaml/v4`.
+All code is in one `package main`, one file per area, each with its tests in
+the matching `_test.go` file. The only dependency is `go.yaml.in/yaml/v4`.
 
 ```
-main.go, main_test.go, fuzz_test.go
+main.go                # main, run, the global state, --version
+config.go              # Config, flags, YAML loading and validation
+server.go              # Backend probe, signals, listener, http.Server, shutdown
+security.go            # Request target, Host, "..", management and upgrade checks
+proxy.go               # handleRequest, ReverseProxy, meteredBody, recordQuery
+capture.go             # JSON, SSE and NDJSON body captures
+payload.go             # MetricsData, llmPayload decoding, merge, derived values
+metrics.go             # Aggregates and the status line
+csv.go                 # CSV recorder and formula guards
+output.go              # debugf, errorLog, escapeControls, escapeTruncated
+helpers_test.go        # Test helpers shared by several test files
+fuzz_test.go           # Fuzz targets
 config.yaml            # Default config, with comments for every setting
 testdata/              # Captured responses: lm_* (LM Studio), ol_* (Ollama)
 testdata/fuzz/         # Fuzz inputs that found bugs, replayed by go test
@@ -306,8 +317,9 @@ info. New captures must implement `diag()` and `firstOutput()`.
 
 ## 6. Rules for changes
 
-- **Standard library first**; keep a single module. Splitting `main.go` into
-  more files in `package main` is fine.
+- **Standard library first**; keep a single module and `package main`. Put
+  new code in the file for its area (§1) and its tests in the matching
+  `_test.go`; helpers used by several test files go in `helpers_test.go`.
 - **Don't buffer response bodies** before forwarding: reading the body in
   `ModifyResponse` would hold back headers and break SSE
   (`TestProxyStreamsSSEWithoutBuffering`).

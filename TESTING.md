@@ -15,7 +15,7 @@ new upstream or endpoint, capture both a JSON and a streamed response:
 3. Name the file `<upstream>_<api>[_stream][_variant].<ext>`, e.g.
    `ol_chat_stream.ndjson` (`lm_` = LM Studio, `ol_` = Ollama).
 4. Check the file for anything private; captures are committed.
-5. Add it to `TestCaptureFixtures` in `main_test.go` and to the table below,
+5. Add it to `TestCaptureFixtures` in `capture_test.go` and to the table below,
    with the capture date and server version.
 
 `.gitattributes` keeps `testdata/` byte-exact, so line endings don't change on
