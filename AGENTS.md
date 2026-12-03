@@ -46,7 +46,8 @@ go test -run '^$' -fuzz='^FuzzCaptureSplit$' -fuzztime=30s .   # one target per 
 
 - Tests start a fake upstream and the proxy with `httptest`. `run()` tests
   (`TestRun*`) start the whole program with a config file in `t.TempDir()`, a
-  port from `freePort()` and a context whose end stops it. `startProxy()`
+  listener from `holdListener()` and a context whose end stops it. Never
+  close a listener to reuse its port: another process can take it first. `startProxy()`
   resets the global state (`cfg`, `metrics`, `proxy`, `out`, `csvLog`);
   shutdown tests run `serve()` with their own contexts via `startServe()`.
 - Metrics are recorded on the proxy's goroutine, so never assert right after a

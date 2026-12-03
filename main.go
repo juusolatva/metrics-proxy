@@ -585,8 +585,9 @@ func setupSignalHandling(onFirst, onSecond func()) (stop func()) {
 }
 
 // listen opens the proxy's listening socket on cfg.ProxyPort, on all
-// interfaces.
-func listen() (net.Listener, error) {
+// interfaces. It is a variable so tests can hand run a listener they hold
+// already, rather than a port another process could take before run binds it.
+var listen = func() (net.Listener, error) {
 	return net.Listen("tcp", fmt.Sprintf(":%d", cfg.ProxyPort))
 }
 

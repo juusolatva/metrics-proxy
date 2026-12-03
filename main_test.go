@@ -1313,16 +1313,11 @@ func TestListenPortInUse(t *testing.T) {
 func TestRunProxyServesUntilStopped(t *testing.T) {
 	target, hits := startCountingUpstream(t)
 	startProxy(t, target)
-	free, err := net.Listen("tcp", ":0")
+	ln, err := net.Listen("tcp", ":0") // kept open, so no other process takes the port
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.ProxyPort = free.Addr().(*net.TCPAddr).Port
-	free.Close()
-	ln, err := listen()
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg.ProxyPort = ln.Addr().(*net.TCPAddr).Port
 
 	stopCtx, stop := context.WithCancel(context.Background())
 	defer stop()
@@ -1352,15 +1347,21 @@ func TestRunProxyServesUntilStopped(t *testing.T) {
 	}
 }
 
-// freePort returns a TCP port that was free a moment ago.
-func freePort(t *testing.T) int {
+// holdListener opens a listener on a free port and makes listen (and so run)
+// return it, so no other process can take the port before run uses it.
+func holdListener(t *testing.T) (ln net.Listener, port int) {
 	t.Helper()
 	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
+	orig := listen
+	listen = func() (net.Listener, error) { return ln, nil }
+	t.Cleanup(func() {
+		listen = orig
+		ln.Close()
+	})
+	return ln, ln.Addr().(*net.TCPAddr).Port
 }
 
 // writeRunConfig writes a config file for run() that listens on proxyPort
@@ -1422,22 +1423,20 @@ func TestRunExitStatus(t *testing.T) {
 // A failure after the port is bound still closes the listener: run returns
 // instead of calling os.Exit, so its deferred cleanup runs.
 func TestRunClosesListenerOnCSVError(t *testing.T) {
-	port := freePort(t)
+	ln, port := holdListener(t)
 	config := writeRunConfig(t, port, startUpstream(t, http.NotFoundHandler()))
 	code, _, stderr := runOnce(t, t.Context(), "--config", config, "--csv", t.TempDir()) // a directory
 	if code != 1 || !strings.Contains(stderr, "Error opening CSV file: ") {
 		t.Fatalf("run() = %d, stderr %q; want 1 and a CSV error", code, stderr)
 	}
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
-	if err != nil {
-		t.Fatalf("port %d still in use after run returned: %v", port, err)
+	if _, err := ln.Accept(); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("Accept() after run returned: %v, want the listener closed", err)
 	}
-	ln.Close()
 }
 
 func TestRunServesUntilCanceled(t *testing.T) {
 	target, hits := startCountingUpstream(t)
-	port := freePort(t)
+	_, port := holdListener(t)
 	config := writeRunConfig(t, port, target)
 	csvPath := filepath.Join(t.TempDir(), "stats.csv")
 	startProxy(t, target) // resets the global state
@@ -1447,7 +1446,14 @@ func TestRunServesUntilCanceled(t *testing.T) {
 	var stdout, stderr syncBuffer
 	codec := make(chan int, 1)
 	go func() { codec <- run(ctx, []string{"--config", config, "--csv", csvPath}, &stdout, &stderr) }()
-	waitForLog(t, &stdout, "Press Ctrl+C to stop")
+	waitFor(t, "run to start serving", func() bool {
+		select {
+		case code := <-codec:
+			t.Fatalf("run() = %d before serving; stderr: %q", code, stderr.String())
+		default:
+		}
+		return strings.Contains(stdout.String(), "Press Ctrl+C to stop")
+	})
 	probes := hits.Load() // detectBackend's
 
 	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/v1/models", port))
@@ -1526,6 +1532,25 @@ func TestServerRequestHeaderLimit(t *testing.T) {
 	if resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge || hits.Load() != 0 {
 		t.Errorf("status %d, %d upstream hits; want 431 and nothing forwarded", resp.StatusCode, hits.Load())
 	}
+}
+
+// The server built by newServer logs its own errors through errorLog. A
+// failed TLS handshake is one http.Server logs itself; the proxy serves plain
+// HTTP, so the test server is switched to TLS only to provoke it.
+func TestServerErrorLogToOut(t *testing.T) {
+	_, logs := startProxy(t, startUpstream(t, http.NotFoundHandler()))
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = newServer()
+	srv.StartTLS()
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(conn, "\x16\x03\x01\x00\x02\x01\x00") // a truncated ClientHello
+	conn.Close()
+	waitForLog(t, logs, "[ERROR] http: TLS handshake error from ")
 }
 
 // Errors that net/http logs itself go to out as escaped [ERROR] lines, not
