@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"math"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -75,7 +77,34 @@ func FuzzCaptureSplit(f *testing.F) {
 		if gotDiag != wantDiag {
 			t.Errorf("%s split by %v: diag %+v, whole body gives %+v", contentType, cuts, gotDiag, wantDiag)
 		}
+		checkMetricsBounds(t, wantData)
 	})
+}
+
+// checkMetricsBounds checks that parsed metrics stay within the plausibility
+// limits, also once completeDerived has filled in totals and rates: token
+// sums must fit a 32-bit int, and implausible values count as unreported.
+func checkMetricsBounds(t *testing.T, d MetricsData) {
+	t.Helper()
+	for name, n := range map[string]int{"prompt": d.PromptTokens, "completion": d.CompletionTokens, "total": d.TotalTokens} {
+		if n < 0 || n > maxTokenCount {
+			t.Errorf("%s tokens = %d, want 0..%d", name, n, maxTokenCount)
+		}
+	}
+	if d.TimeToFirstToken < 0 || d.TimeToFirstToken > maxTTFTSeconds*time.Second {
+		t.Errorf("time to first token = %v, want 0..%ds", d.TimeToFirstToken, maxTTFTSeconds)
+	}
+	if d.Duration != 0 || d.TPSEstimated || d.TTFTMeasured {
+		t.Errorf("capture set fields only the proxy sets: %+v", d)
+	}
+	d.Duration = time.Second
+	d.completeDerived(0)
+	if d.TokensPerSecond < 0 || d.TokensPerSecond > maxTokensPerSecond {
+		t.Errorf("tokens/s = %v, want 0..%v", d.TokensPerSecond, maxTokensPerSecond)
+	}
+	if d.TotalTokens < 0 || int64(d.TotalTokens) > 2*maxTokenCount || int64(d.TotalTokens) > math.MaxInt32 {
+		t.Errorf("derived total tokens = %d, want 0..%d", d.TotalTokens, 2*maxTokenCount)
+	}
 }
 
 // FuzzEscapeControls checks that escaped text has nothing left to escape,

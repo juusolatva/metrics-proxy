@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,12 +52,28 @@ func (b *syncBuffer) String() string {
 func resetMetrics() {
 	metrics.mu.Lock()
 	defer metrics.mu.Unlock()
-	metrics.TokensPerSecond = 0
 	metrics.TotalTokens = 0
 	metrics.QueryCount = 0
-	metrics.ModelName = ""
-	metrics.AvgTimePerQuery = 0
+	metrics.TotalDuration = 0
 	metrics.History = nil
+}
+
+// lastTPS returns the tokens/s recorded for the most recent query.
+func lastTPS(t *testing.T) float64 {
+	t.Helper()
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
+	if len(metrics.History) == 0 {
+		t.Fatal("no query recorded")
+	}
+	return metrics.History[len(metrics.History)-1]
+}
+
+// totalTokens returns the tokens summed over all recorded queries.
+func totalTokens() int64 {
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
+	return metrics.TotalTokens
 }
 
 // startUpstream starts a fake LM Studio server and returns its URL.
@@ -114,8 +132,8 @@ func waitForLog(t *testing.T, logs *syncBuffer, want string) {
 func waitForQueries(t *testing.T, n int) {
 	t.Helper()
 	waitFor(t, fmt.Sprintf("%d recorded queries", n), func() bool {
-		metrics.mu.RLock()
-		defer metrics.mu.RUnlock()
+		metrics.mu.Lock()
+		defer metrics.mu.Unlock()
 		return metrics.QueryCount >= n
 	})
 }
@@ -372,11 +390,15 @@ func TestParseFlags(t *testing.T) {
 		}
 	}
 
+	if o, err := parseFlags([]string{"--version"}, io.Discard); err != nil || !o.version {
+		t.Errorf("--version: got %+v, %v; want version set", o, err)
+	}
+
 	var output bytes.Buffer
 	if _, err := parseFlags([]string{"--help"}, &output); !errors.Is(err, flag.ErrHelp) {
 		t.Errorf("--help: err = %v, want flag.ErrHelp", err)
 	}
-	if help := output.String(); !strings.Contains(help, "--config file") || !strings.Contains(help, `(default "config.yaml")`) || !strings.Contains(help, "--csv file") {
+	if help := output.String(); !strings.Contains(help, "--config file") || !strings.Contains(help, `(default "config.yaml")`) || !strings.Contains(help, "--csv file") || !strings.Contains(help, "--version") {
 		t.Errorf("help output missing flags or default:\n%s", help)
 	}
 }
@@ -441,22 +463,18 @@ func TestProxyForwardsRequestAndResponse(t *testing.T) {
 		t.Errorf("client body = %q, want upstream body unchanged", got)
 	}
 
-	waitForQueries(t, 1)
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
-	if metrics.ModelName != "qwen2.5-7b-instruct" {
-		t.Errorf("ModelName = %q", metrics.ModelName)
+	waitForLog(t, logs, "Model: qwen2.5-7b-instruct | Tokens: 10 in / 20 out")
+	if got := totalTokens(); got != 30 {
+		t.Errorf("TotalTokens = %d, want 30", got)
 	}
-	if metrics.TotalTokens != 30 {
-		t.Errorf("TotalTokens = %d, want 30", metrics.TotalTokens)
+	if tps := lastTPS(t); tps <= 0 {
+		t.Errorf("TokensPerSecond = %v, want derived rate > 0", tps)
 	}
-	if metrics.TokensPerSecond <= 0 {
-		t.Errorf("TokensPerSecond = %v, want derived rate > 0", metrics.TokensPerSecond)
-	}
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
 	if len(metrics.History) != 1 {
 		t.Errorf("len(History) = %d, want 1", len(metrics.History))
 	}
-	waitForLog(t, logs, "Tokens: 10 in / 20 out")
 }
 
 func TestProxyLMStudioNativeJSON(t *testing.T) {
@@ -477,19 +495,16 @@ func TestProxyLMStudioNativeJSON(t *testing.T) {
 	readAll(t, resp.Body)
 	resp.Body.Close()
 
-	waitForQueries(t, 1)
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
-	if metrics.ModelName != "openai/gpt-oss-20b" {
-		t.Errorf("ModelName = %q", metrics.ModelName)
-	}
-	if metrics.TotalTokens != 646+586 {
-		t.Errorf("TotalTokens = %d, want %d", metrics.TotalTokens, 646+586)
-	}
-	if metrics.TokensPerSecond != 29.753900615398926 {
-		t.Errorf("TokensPerSecond = %v", metrics.TokensPerSecond)
-	}
 	waitForLog(t, logs, "TPS: 29.75 | TTFT: 1.09s")
+	if !strings.Contains(logs.String(), "Model: openai/gpt-oss-20b") {
+		t.Errorf("model missing from status line:\n%s", logs.String())
+	}
+	if got := totalTokens(); got != 646+586 {
+		t.Errorf("TotalTokens = %d, want %d", got, 646+586)
+	}
+	if tps := lastTPS(t); tps != 29.753900615398926 {
+		t.Errorf("TokensPerSecond = %v", tps)
+	}
 }
 
 func TestProxyStreamsSSEWithoutBuffering(t *testing.T) {
@@ -509,41 +524,15 @@ func TestProxyStreamsSSEWithoutBuffering(t *testing.T) {
 		<-release
 		io.WriteString(w, rest)
 	}))
-	srv, _ := startProxy(t, target)
+	srv, logs := startProxy(t, target)
 	t.Cleanup(unblock) // runs before the servers close, so their handlers can finish
 
 	// The headers and first event must arrive while the upstream is still
 	// generating. A buffering proxy would block in http.Post itself, so the
-	// request is made inside the timed goroutine, which also reads the rest
-	// of the stream once released and closes the body.
-	type result struct {
-		body string
-		err  error
-	}
-	gotFirst := make(chan result, 1)
-	gotRest := make(chan result, 1)
-	go func() {
-		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":true}`))
-		if err != nil {
-			gotFirst <- result{err: err}
-			return
-		}
-		defer resp.Body.Close()
-
-		br := bufio.NewReader(resp.Body)
-		var sb strings.Builder
-		for !strings.HasSuffix(sb.String(), "\n\n") {
-			line, err := br.ReadString('\n')
-			sb.WriteString(line)
-			if err != nil {
-				break
-			}
-		}
-		gotFirst <- result{body: sb.String()}
-
-		b, err := io.ReadAll(br)
-		gotRest <- result{body: string(b), err: err}
-	}()
+	// request is made inside the timed goroutine.
+	gotFirst := make(chan streamResult, 1)
+	gotRest := make(chan streamResult, 1)
+	go postAndReadInParts(srv.URL+"/v1/chat/completions", gotFirst, gotRest)
 
 	select {
 	case r := <-gotFirst:
@@ -570,15 +559,43 @@ func TestProxyStreamsSSEWithoutBuffering(t *testing.T) {
 		t.Fatal("rest of the stream not delivered after the upstream finished")
 	}
 
-	waitForQueries(t, 1)
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
-	if metrics.ModelName != "m" || metrics.TotalTokens != 7 {
-		t.Errorf("ModelName = %q, TotalTokens = %d; want m, 7", metrics.ModelName, metrics.TotalTokens)
+	waitForLog(t, logs, "Model: m |")
+	if got := totalTokens(); got != 7 {
+		t.Errorf("TotalTokens = %d, want 7", got)
 	}
-	if metrics.TokensPerSecond <= 0 {
-		t.Errorf("TokensPerSecond = %v, want derived rate > 0", metrics.TokensPerSecond)
+	if tps := lastTPS(t); tps <= 0 {
+		t.Errorf("TokensPerSecond = %v, want derived rate > 0", tps)
 	}
+}
+
+type streamResult struct {
+	body string
+	err  error
+}
+
+// postAndReadInParts posts a streamed chat request to url and sends its first
+// SSE event to first, then the rest of the stream to rest.
+func postAndReadInParts(url string, first, rest chan<- streamResult) {
+	resp, err := http.Post(url, "application/json", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		first <- streamResult{err: err}
+		return
+	}
+	defer resp.Body.Close()
+
+	br := bufio.NewReader(resp.Body)
+	var sb strings.Builder
+	for !strings.HasSuffix(sb.String(), "\n\n") {
+		line, err := br.ReadString('\n')
+		sb.WriteString(line)
+		if err != nil {
+			break
+		}
+	}
+	first <- streamResult{body: sb.String()}
+
+	b, err := io.ReadAll(br)
+	rest <- streamResult{body: string(b), err: err}
 }
 
 const lmStudioV1Stream = "event: chat.start\r\ndata: {\"type\":\"chat.start\",\"model_instance_id\":\"openai/gpt-oss-20b\"}\r\n\r\n" +
@@ -592,7 +609,7 @@ func TestProxyLMStudioNativeSSE(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, lmStudioV1Stream)
 	}))
-	srv, _ := startProxy(t, target)
+	srv, logs := startProxy(t, target)
 
 	resp, err := http.Post(srv.URL+"/api/v1/chat", "application/json", strings.NewReader(`{"stream":true}`))
 	if err != nil {
@@ -603,11 +620,9 @@ func TestProxyLMStudioNativeSSE(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	waitForQueries(t, 1)
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
-	if metrics.ModelName != "openai/gpt-oss-20b" || metrics.TotalTokens != 329+268 || metrics.TokensPerSecond != 43.73 {
-		t.Errorf("got model %q, tokens %d, tps %v", metrics.ModelName, metrics.TotalTokens, metrics.TokensPerSecond)
+	waitForLog(t, logs, "Model: openai/gpt-oss-20b |")
+	if tokens, tps := totalTokens(), lastTPS(t); tokens != 329+268 || tps != 43.73 {
+		t.Errorf("got tokens %d, tps %v", tokens, tps)
 	}
 }
 
@@ -959,7 +974,7 @@ func checkProxyWrapperLimit(t *testing.T, contentType string) {
 		w.Header().Set("Content-Type", contentType)
 		w.Write(body)
 	}))
-	srv, _ := startProxy(t, target)
+	srv, logs := startProxy(t, target)
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
@@ -968,16 +983,11 @@ func checkProxyWrapperLimit(t *testing.T, contentType string) {
 	if readAll(t, resp.Body) != string(body) {
 		t.Fatal("inspection changed the forwarded response")
 	}
-	waitForQueries(t, 1)
 	want := "outer"
 	if contentType != "application/json" {
 		want = "next" // later documents get a fresh inspection budget
 	}
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
-	if metrics.ModelName != want {
-		t.Errorf("model = %q, want %q", metrics.ModelName, want)
-	}
+	waitForLog(t, logs, "Model: "+want+" |")
 }
 
 func TestProxyOllamaNativeNDJSON(t *testing.T) {
@@ -986,7 +996,7 @@ func TestProxyOllamaNativeNDJSON(t *testing.T) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		w.Write(stream)
 	}))
-	srv, _ := startProxy(t, target)
+	srv, logs := startProxy(t, target)
 	cfg.APIEndpoints = append(cfg.APIEndpoints, "/api/*")
 
 	resp, err := http.Post(srv.URL+"/api/chat", "application/json", strings.NewReader(`{"stream":true}`))
@@ -998,11 +1008,9 @@ func TestProxyOllamaNativeNDJSON(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	waitForQueries(t, 1)
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
-	if metrics.ModelName != "qwen3:4b-instruct-2507-q8_0" || metrics.TotalTokens != 30 || !approxEqual(metrics.TokensPerSecond, 10/0.341097) {
-		t.Errorf("got model %q, tokens %d, tps %v", metrics.ModelName, metrics.TotalTokens, metrics.TokensPerSecond)
+	waitForLog(t, logs, "Model: qwen3:4b-instruct-2507-q8_0 |")
+	if tokens, tps := totalTokens(), lastTPS(t); tokens != 30 || !approxEqual(tps, 10/0.341097) {
+		t.Errorf("got tokens %d, tps %v", tokens, tps)
 	}
 }
 
@@ -1232,8 +1240,13 @@ func TestDebugUpstreamReadError(t *testing.T) {
 		resp.Body.Close()
 	}
 	waitForLog(t, logs, "| incomplete")
-	if want := "body ended before EOF (upstream read error: "; !strings.Contains(logs.String(), want) {
-		t.Errorf("logs missing %q:\n%s", want, logs)
+	for _, want := range []string{
+		"body ended before EOF (upstream read error: ",
+		"[ERROR] httputil: ReverseProxy read error during body copy: ", // through errorLog
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs missing %q:\n%s", want, logs)
+		}
 	}
 }
 
@@ -1339,6 +1352,192 @@ func TestRunProxyServesUntilStopped(t *testing.T) {
 	}
 }
 
+// freePort returns a TCP port that was free a moment ago.
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// writeRunConfig writes a config file for run() that listens on proxyPort
+// and forwards to upstream, and returns its path.
+func writeRunConfig(t *testing.T, proxyPort int, upstream *url.URL) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := fmt.Sprintf("proxy_port: %d\nserver:\n  host: %s\n  port: %s\n", proxyPort, upstream.Hostname(), upstream.Port())
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// runOnce calls run with args and returns its exit status and output.
+func runOnce(t *testing.T, ctx context.Context, args ...string) (code int, stdout, stderr string) {
+	t.Helper()
+	startProxy(t, startUpstream(t, http.NotFoundHandler())) // resets the global state
+	var o, e syncBuffer
+	code = run(ctx, args, &o, &e)
+	return code, o.String(), e.String()
+}
+
+func TestRunExitStatus(t *testing.T) {
+	upstream := startUpstream(t, http.NotFoundHandler())
+	busy, err := net.Listen("tcp", ":0") // same wildcard address listen uses
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	busyConfig := writeRunConfig(t, busy.Addr().(*net.TCPAddr).Port, upstream)
+
+	for _, tt := range []struct {
+		name       string
+		args       []string
+		wantCode   int
+		wantStdout string
+		wantStderr string
+	}{
+		{"help", []string{"--help"}, 0, "", "Usage:"},
+		{"bad flag", []string{"--bogus"}, 2, "", "flag provided but not defined"},
+		{"version", []string{"--version"}, 0, "metrics_proxy ", ""},
+		{"missing config", []string{"--config", filepath.Join(t.TempDir(), "none.yaml")}, 1, "=== LLM Metrics Proxy ===", "Error loading config: "},
+		{"port in use", []string{"--config", busyConfig}, 1, "Loaded config from ", "Error starting proxy: "},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			code, stdout, stderr := runOnce(t, t.Context(), tt.args...)
+			if code != tt.wantCode || !strings.Contains(stdout, tt.wantStdout) || !strings.Contains(stderr, tt.wantStderr) {
+				t.Errorf("run(%q) = %d\nstdout: %q\nstderr: %q\nwant %d, stdout with %q, stderr with %q",
+					tt.args, code, stdout, stderr, tt.wantCode, tt.wantStdout, tt.wantStderr)
+			}
+			if tt.wantStderr == "" && stderr != "" {
+				t.Errorf("unexpected stderr: %q", stderr)
+			}
+		})
+	}
+}
+
+// A failure after the port is bound still closes the listener: run returns
+// instead of calling os.Exit, so its deferred cleanup runs.
+func TestRunClosesListenerOnCSVError(t *testing.T) {
+	port := freePort(t)
+	config := writeRunConfig(t, port, startUpstream(t, http.NotFoundHandler()))
+	code, _, stderr := runOnce(t, t.Context(), "--config", config, "--csv", t.TempDir()) // a directory
+	if code != 1 || !strings.Contains(stderr, "Error opening CSV file: ") {
+		t.Fatalf("run() = %d, stderr %q; want 1 and a CSV error", code, stderr)
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		t.Fatalf("port %d still in use after run returned: %v", port, err)
+	}
+	ln.Close()
+}
+
+func TestRunServesUntilCanceled(t *testing.T) {
+	target, hits := startCountingUpstream(t)
+	port := freePort(t)
+	config := writeRunConfig(t, port, target)
+	csvPath := filepath.Join(t.TempDir(), "stats.csv")
+	startProxy(t, target) // resets the global state
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var stdout, stderr syncBuffer
+	codec := make(chan int, 1)
+	go func() { codec <- run(ctx, []string{"--config", config, "--csv", csvPath}, &stdout, &stderr) }()
+	waitForLog(t, &stdout, "Press Ctrl+C to stop")
+	probes := hits.Load() // detectBackend's
+
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/v1/models", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || hits.Load() != probes+1 {
+		t.Errorf("status %d, %d upstream hits after %d probes; want the request forwarded", resp.StatusCode, hits.Load(), probes)
+	}
+
+	cancel()
+	select {
+	case code := <-codec:
+		if code != 0 {
+			t.Errorf("run() = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run() did not return after its context ended")
+	}
+	if got := stdout.String(); !strings.Contains(got, "Proxy stopped") {
+		t.Errorf("stdout missing shutdown:\n%s", got)
+	}
+	if got := stderr.String(); got != "" {
+		t.Errorf("unexpected stderr: %q", got)
+	}
+	if data, err := os.ReadFile(csvPath); err != nil || !strings.HasPrefix(string(data), "timestamp,") {
+		t.Errorf("CSV file = %q, %v; want a header", data, err)
+	}
+}
+
+func TestFormatVersion(t *testing.T) {
+	info := &debug.BuildInfo{
+		GoVersion: "go1.26.1",
+		Main:      debug.Module{Version: "v1.2.3"},
+		Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: "0123456789abcdef0123"},
+			{Key: "vcs.modified", Value: "true"},
+		},
+	}
+	for _, tt := range []struct {
+		info *debug.BuildInfo
+		ok   bool
+		want string
+	}{
+		{info, true, "metrics_proxy v1.2.3 (commit 0123456789ab, modified, go1.26.1)"},
+		{&debug.BuildInfo{GoVersion: "go1.26.1"}, true, "metrics_proxy (devel) (go1.26.1)"},
+		{&debug.BuildInfo{GoVersion: "go1.26.1", Settings: []debug.BuildSetting{{Key: "vcs.modified", Value: "false"}}}, true, "metrics_proxy (devel) (go1.26.1)"},
+		{nil, false, "metrics_proxy (no build information)"},
+	} {
+		if got := formatVersion(tt.info, tt.ok); got != tt.want {
+			t.Errorf("formatVersion() = %q, want %q", got, tt.want)
+		}
+	}
+	if got := versionString(); !strings.HasPrefix(got, "metrics_proxy ") {
+		t.Errorf("versionString() = %q", got)
+	}
+}
+
+// Clients get the same 64 KiB header limit as the upstream.
+func TestServerRequestHeaderLimit(t *testing.T) {
+	target, hits := startCountingUpstream(t)
+	startProxy(t, target)
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = newServer()
+	srv.Start()
+	defer srv.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/models", nil)
+	req.Header.Set("X-Big", strings.Repeat("x", 2*maxHeaderBytes))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge || hits.Load() != 0 {
+		t.Errorf("status %d, %d upstream hits; want 431 and nothing forwarded", resp.StatusCode, hits.Load())
+	}
+}
+
+// Errors that net/http logs itself go to out as escaped [ERROR] lines, not
+// to stderr.
+func TestErrorLogEscapesToOut(t *testing.T) {
+	_, logs := startProxy(t, startUpstream(t, http.NotFoundHandler()))
+	errorLog.Printf("http: bad request from %s", "a\x1b[31mb\n[Proxy] fake")
+	if got, want := logs.String(), "[ERROR] http: bad request from a\\x1b[31mb\\n[Proxy] fake\n"; got != want {
+		t.Errorf("logged %q, want %q", got, want)
+	}
+}
+
 func TestUpstreamURL(t *testing.T) {
 	for host, want := range map[string]string{
 		"localhost": "http://localhost:1234", "192.0.2.1": "http://192.0.2.1:1234", "::1": "http://[::1]:1234",
@@ -1381,8 +1580,8 @@ func TestNonAPIPathForwardedUnmetered(t *testing.T) {
 	if !strings.Contains(logs.String(), "not metered)") {
 		t.Errorf("logs don't mark the requests as not metered:\n%s", logs.String())
 	}
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
 	if metrics.QueryCount != 0 {
 		t.Errorf("QueryCount = %d, want unmetered requests not counted", metrics.QueryCount)
 	}
@@ -1774,8 +1973,8 @@ func TestUpgradeOnMeteredPathNotWrapped(t *testing.T) {
 			t.Errorf("logs missing %q:\n%s", want, logs)
 		}
 	}
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
 	if metrics.QueryCount != 0 {
 		t.Errorf("QueryCount = %d, want 0 for an upgraded connection", metrics.QueryCount)
 	}
@@ -1834,8 +2033,8 @@ func TestNonInferenceResponseNotCounted(t *testing.T) {
 	waitFor(t, "request log line", func() bool {
 		return strings.Contains(logs.String(), "[Proxy] GET /v1/models 200")
 	})
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
 	if metrics.QueryCount != 0 {
 		t.Errorf("QueryCount = %d, want 0", metrics.QueryCount)
 	}
@@ -1987,11 +2186,6 @@ func checkProxyCSVFormula(t *testing.T, field string) {
 	}
 	if got := rows[1][4]; got != "'"+model {
 		t.Errorf("model cell = %q, want %q", got, "'"+model)
-	}
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
-	if metrics.ModelName != model {
-		t.Errorf("CSV escaping changed aggregate model to %q", metrics.ModelName)
 	}
 }
 
@@ -2288,7 +2482,7 @@ func TestUpstreamTransport(t *testing.T) {
 		t.Error("reverse proxy doesn't use upstreamTransport")
 	}
 	tr := upstreamTransport
-	if tr.Proxy != nil || tr.MaxIdleConnsPerHost != 16 || tr.MaxResponseHeaderBytes != maxResponseHeaderBytes {
+	if tr.Proxy != nil || tr.MaxIdleConnsPerHost != 16 || tr.MaxResponseHeaderBytes != maxHeaderBytes {
 		t.Errorf("upstreamTransport: Proxy set %t, MaxIdleConnsPerHost %d, MaxResponseHeaderBytes %d",
 			tr.Proxy != nil, tr.MaxIdleConnsPerHost, tr.MaxResponseHeaderBytes)
 	}
@@ -2298,16 +2492,16 @@ func TestUpstreamTransport(t *testing.T) {
 }
 
 // bigHeaderUpstream answers like Ollama, with a response header larger than
-// maxResponseHeaderBytes.
+// maxHeaderBytes.
 func bigHeaderUpstream(t *testing.T) *url.URL {
 	return startUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Big", strings.Repeat("x", maxResponseHeaderBytes+1))
+		w.Header().Set("X-Big", strings.Repeat("x", maxHeaderBytes+1))
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"version":"0.40.2"}`)
 	}))
 }
 
-// Response headers beyond maxResponseHeaderBytes are refused, for proxied
+// Response headers beyond maxHeaderBytes are refused, for proxied
 // requests and for the startup probe (so detectBackend uses the same
 // transport: http.DefaultTransport allows 10 MiB).
 func TestUpstreamResponseHeaderLimit(t *testing.T) {
@@ -2587,8 +2781,8 @@ func TestConcurrentRequests(t *testing.T) {
 	wg.Wait()
 
 	waitForQueries(t, n)
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
 	if metrics.QueryCount != n || metrics.TotalTokens != n*30 {
 		t.Errorf("QueryCount = %d, TotalTokens = %d; want %d, %d", metrics.QueryCount, metrics.TotalTokens, n, n*30)
 	}
@@ -2615,11 +2809,8 @@ func TestUpdateGlobalMetrics(t *testing.T) {
 	if snap != want {
 		t.Errorf("snapshot = %+v, want %+v", snap, want)
 	}
-	if len(metrics.History) != 2 || metrics.History[1].TokensPerSec != 30 {
-		t.Errorf("history should hold the newest 2 points, newest last: %+v", metrics.History)
-	}
-	if metrics.TokensPerSecond != 30 {
-		t.Errorf("TokensPerSecond = %v, want most recent 30", metrics.TokensPerSecond)
+	if !slices.Equal(metrics.History, []float64{20, 30}) {
+		t.Errorf("history should hold the newest 2 rates, newest last: %v", metrics.History)
 	}
 }
 
@@ -2713,13 +2904,11 @@ func checkStreamTimeBasis(t *testing.T, chunks []string, basis string) {
 	if got := logs.String(); !strings.Contains(got, "estimated as "+basis) {
 		t.Errorf("want TPS estimated as %q:\n%s", basis, got)
 	}
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
 	// 2 completion tokens over the 40 ms of pauses or more: about 50 tok/s at
 	// most. The proxy notes the first output only after parsing its chunk,
 	// which the race detector can delay, so allow up to 100 (20 ms).
-	if metrics.TokensPerSecond <= 0 || metrics.TokensPerSecond > 100 {
-		t.Errorf("TokensPerSecond = %v, want a plausible estimate (at most 100)", metrics.TokensPerSecond)
+	if tps := lastTPS(t); tps <= 0 || tps > 100 {
+		t.Errorf("TokensPerSecond = %v, want a plausible estimate (at most 100)", tps)
 	}
 }
 
@@ -2774,11 +2963,9 @@ func checkStreamTimeFromOutput(t *testing.T, chunks []string, load time.Duration
 	if basis == "stream time" && !strings.Contains(got, "from the first output") {
 		t.Errorf("want the stream time measured from the first output:\n%s", got)
 	}
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
 	// At most about 250 (10 tokens over 2 pauses of 20 ms); up to 500 allows
 	// for the first output being noted late (see checkStreamTimeBasis).
-	if tps := metrics.TokensPerSecond; tps <= minTPS || tps > 10/(20*time.Millisecond).Seconds() {
+	if tps := lastTPS(t); tps <= minTPS || tps > 10/(20*time.Millisecond).Seconds() {
 		t.Errorf("TokensPerSecond = %v, want above %v (the load excluded) and at most 500", tps, minTPS)
 	}
 }

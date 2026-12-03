@@ -31,6 +31,7 @@ go build -o metrics_proxy .
 ./metrics_proxy                                   # reads ./config.yaml
 ./metrics_proxy --config ~/metrics_proxy/ollama.yaml
 ./metrics_proxy --help
+./metrics_proxy --version                         # version, commit and Go version
 ```
 
 ### Connecting clients
@@ -82,7 +83,10 @@ Each completed query then prints a line like this:
 Requests without inference data (model lists, errors) are logged as
 `[Proxy]` lines and not counted. If the upstream can't be reached or sends
 oversized headers, the client gets `502 Bad Gateway` and the proxy logs an
-`[ERROR]` line. Requests to the upstream ignore `HTTP_PROXY` and similar
+`[ERROR]` line; errors Go's HTTP server and proxy report themselves (such as
+an upstream connection breaking mid-stream) are logged as `[ERROR]` lines
+too. Request headers over 64 KiB get `431 Request Header Fields Too Large`.
+Requests to the upstream ignore `HTTP_PROXY` and similar
 environment variables. Control characters, invalid UTF-8 and bidirectional text
 controls in paths, model names and error messages are printed as Go escapes
 (`\x1b`, `\xff`, `\u202e`).
@@ -154,7 +158,8 @@ logging:
 ```
 
 To front Ollama, set the server to `localhost:11434` and add `"/api/*"` to
-`api_endpoints`.
+`api_endpoints`. Entries match as path prefixes, so `"/v1"` also matches
+`/v10`; end them with `/` or `*` to match only the paths below.
 
 Requests outside `api_endpoints` (such as `/api/tags`) are forwarded unchanged
 and logged without metrics, e.g. `[Proxy] GET /models 404 (0.01s, not
@@ -166,7 +171,8 @@ YAML document are errors naming the line, e.g.
 that can't work are errors naming the setting, e.g. ports outside 1–65535, a
 `server.host` with a scheme or port, `api_endpoints` not starting with `/` or
 with `*` anywhere but at the end, malformed `allowed_hosts` entries, or a
-`history_points` below 1.
+`history_points` below 1. Errors at startup (config, port in use, CSV file)
+are printed to stderr and end the proxy with exit status 1.
 
 ### Management requests
 
@@ -273,6 +279,7 @@ Bodies, query strings and credentials in URLs are never logged.
 
 ```bash
 go test -race ./...
+GOARCH=386 go test ./...   # 32-bit build
 go vet ./...
 gofmt -s -l .
 go mod verify

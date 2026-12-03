@@ -53,6 +53,13 @@ jobs:
       - name: Test
         run: go test -race -covermode=atomic -coverprofile=coverage.out -v ./...
 
+      # Token limits and sums must fit a 32-bit int. -race needs a 64-bit
+      # target, and coverage comes from the step above.
+      - name: Test (32-bit)
+        run: go test ./...
+        env:
+          GOARCH: "386"
+
       # SONAR_TOKEN is not available to pull requests from forks or Dependabot,
       # and scheduled runs have no new code to analyze.
       - name: SonarQube Cloud scan
