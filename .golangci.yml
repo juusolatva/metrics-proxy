@@ -3,6 +3,15 @@ version: "2"
 linters:
   # "standard": errcheck, govet, ineffassign, staticcheck, unused.
   default: standard
+  enable:
+    # Mirrors SonarQube Cloud's cognitive complexity limit (go:S3776), tests
+    # included, so it fails locally and on every CI run.
+    - gocognit
+    # Unclosed response bodies (cf. SonarQube's godre:S8208).
+    - bodyclose
+  settings:
+    gocognit:
+      min-complexity: 15 # reports functions above 15
   exclusions:
     presets:
       # Unchecked Close, fmt.Fprint*, os.Setenv and similar.
@@ -12,3 +21,8 @@ linters:
       - path: _test\.go
         linters:
           - errcheck
+      # Test helpers close bodies in t.Cleanup or before returning the
+      # response, which bodyclose can't follow.
+      - path: _test\.go
+        linters:
+          - bodyclose

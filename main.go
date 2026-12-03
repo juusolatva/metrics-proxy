@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -19,6 +20,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,20 +73,13 @@ type LoggingConfig struct {
 
 // Metrics stores collected metrics
 type Metrics struct {
-	TokensPerSecond float64 // most recent query
-	TotalTokens     int64   // cumulative over all queries; int64 so it can't overflow on 32-bit builds
-	QueryCount      int
-	ModelName       string // most recent query that reported a model
-	AvgTimePerQuery time.Duration
-	History         []MetricsHistoryPoint // oldest first
-	mu              sync.RWMutex
-}
-
-type MetricsHistoryPoint struct {
-	Timestamp    time.Time
-	TokensPerSec float64
-	TotalTokens  int
-	Duration     time.Duration
+	TotalTokens   int64 // cumulative over all queries; int64 so it can't overflow on 32-bit builds
+	QueryCount    int
+	TotalDuration time.Duration // summed over all queries, for the average
+	// History holds the tokens/s of the latest metrics.history_points
+	// queries (0 if not known), oldest first.
+	History []float64
+	mu      sync.Mutex
 }
 
 // metricsSnapshot is a consistent copy of the aggregate metrics taken while
@@ -158,22 +153,37 @@ var (
 )
 
 func main() {
-	opts, err := parseFlags(os.Args[1:], os.Stderr)
+	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// run runs the proxy with the command-line arguments args (without the
+// program name) and returns the exit status. The banner and per-request
+// lines go to stdout, usage and fatal errors to stderr. ctx ending forces a
+// shutdown, like a second Ctrl+C. Everything run opens is closed on every
+// return path, so main can call os.Exit with its result.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	opts, err := parseFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
-		os.Exit(0)
+		return 0
 	}
 	if err != nil {
-		os.Exit(2) // parseFlags has printed the error and usage
+		return 2 // parseFlags has printed the error and usage
+	}
+	if opts.version {
+		fmt.Fprintln(stdout, versionString())
+		return 0
 	}
 
-	fmt.Println("=== LLM Metrics Proxy ===")
+	out = stdout
+	fmt.Fprintln(out, "=== LLM Metrics Proxy ===")
 
 	// Load configuration
 	if err := loadConfig(opts.configPath); err != nil {
-		fmt.Printf("Error loading config: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "Error loading config: %v\n", err)
+		return 1
 	}
-	fmt.Printf("Loaded config from %s\n", opts.configPath)
+	fmt.Fprintf(out, "Loaded config from %s\n", opts.configPath)
+	debugf("build: %s", versionString())
 	debugf("config: proxy_port=%d upstream=%s api_endpoints=%q forward_unmatched=%t forward_management=%t allowed_hosts=%q history_points=%d",
 		cfg.ProxyPort, net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port)), cfg.APIEndpoints, cfg.forwardsUnmatched(), cfg.ForwardManagement, cfg.AllowedHosts, cfg.Metrics.HistoryPoints)
 
@@ -183,41 +193,76 @@ func main() {
 	// Setup signal handling for graceful shutdown: stop is done on the first
 	// signal, force on the second. stop is derived from force, since forcing
 	// implies stopping (not the other way round).
-	force, forceNow := context.WithCancel(context.Background())
+	force, forceNow := context.WithCancel(ctx)
 	defer forceNow()
 	stop, stopNow := context.WithCancel(force)
 	defer stopNow()
-	setupSignalHandling(stopNow, forceNow)
+	defer setupSignalHandling(stopNow, forceNow)()
 
 	// Bind the port before announcing it or probing the upstream, so a port
 	// in use fails at once. Connections arriving during the probe wait in the
 	// listen backlog until serve() accepts them.
 	ln, err := listen()
 	if err != nil {
-		fmt.Printf("Error starting proxy: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "Error starting proxy: %v\n", err)
+		return 1
 	}
+	// Closed again by serve; this covers the returns before it.
+	defer func() { _ = ln.Close() }() // a second Close only reports net.ErrClosed
 	// Open the CSV file only once the port is bound, so a port in use
 	// doesn't leave a new file with only a header behind.
 	if opts.csvPath != "" {
 		closeCSV, err := setupCSVLog(opts.csvPath)
 		if err != nil {
-			fmt.Printf("Error opening CSV file: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "Error opening CSV file: %v\n", err)
+			return 1
 		}
 		defer closeCSV()
 	}
-	fmt.Printf("Proxy listening on port %d\n", cfg.ProxyPort)
+	fmt.Fprintf(out, "Proxy listening on port %d\n", cfg.ProxyPort)
 	if backend := detectBackend(stop, target); backend != "" {
-		fmt.Printf("Forwarding to %s at %s\n", backend, target.Host)
+		fmt.Fprintf(out, "Forwarding to %s at %s\n", backend, target.Host)
 	} else {
-		fmt.Printf("Forwarding to upstream at %s (server type not detected)\n", target.Host)
+		fmt.Fprintf(out, "Forwarding to upstream at %s (server type not detected)\n", target.Host)
 	}
 
 	if err := runProxy(stop, force, ln); err != nil {
-		fmt.Printf("Error running proxy: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "Error running proxy: %v\n", err)
+		return 1
 	}
+	return 0
+}
+
+// versionString describes this build: the module version that the go
+// command stamps from version control (a tag, or a pseudo-version ending in
+// "+dirty" for uncommitted changes; "(devel)" if it couldn't), the commit and
+// the Go version.
+func versionString() string {
+	info, ok := debug.ReadBuildInfo()
+	return formatVersion(info, ok)
+}
+
+func formatVersion(info *debug.BuildInfo, ok bool) string {
+	if !ok {
+		return "metrics_proxy (no build information)"
+	}
+	version := info.Main.Version
+	if version == "" {
+		version = "(devel)"
+	}
+	var details []string
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			details = append(details, "commit "+s.Value[:min(len(s.Value), 12)])
+		case "vcs.modified":
+			if s.Value == "true" {
+				details = append(details, "modified")
+			}
+		}
+	}
+	details = append(details, info.GoVersion)
+	return fmt.Sprintf("metrics_proxy %s (%s)", version, strings.Join(details, ", "))
 }
 
 // flagUsage prints the flags in the GNU style (--name). The flag package
@@ -238,6 +283,7 @@ func flagUsage(fs *flag.FlagSet) {
 type options struct {
 	configPath string
 	csvPath    string
+	version    bool
 }
 
 // parseFlags parses the command-line arguments (without the program name).
@@ -250,6 +296,7 @@ func parseFlags(args []string, output io.Writer) (options, error) {
 	fs.Usage = func() { flagUsage(fs) }
 	fs.StringVar(&o.configPath, "config", "config.yaml", "read the configuration from `file`")
 	fs.StringVar(&o.csvPath, "csv", "", "append per-query statistics to this CSV `file`")
+	fs.BoolVar(&o.version, "version", false, "print the version and exit")
 
 	if err := fs.Parse(args); err != nil {
 		return o, err
@@ -513,37 +560,56 @@ func probeJSON(ctx context.Context, client *http.Client, u *url.URL, path string
 // setupSignalHandling calls onFirst on the first SIGINT or SIGTERM (start a
 // graceful shutdown) and onSecond on the second (abort it). After that the
 // signals are handed back to Go's default handling, so a third one ends the
-// process at once, even during the abort's last wait.
-func setupSignalHandling(onFirst, onSecond func()) {
+// process at once, even during the abort's last wait. The returned function
+// hands them back at once and ends the goroutine waiting for them.
+func setupSignalHandling(onFirst, onSecond func()) (stop func()) {
 	sigChan := make(chan os.Signal, 2)
+	done := make(chan struct{})
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
-		<-sigChan
-		onFirst()
-		<-sigChan
-		onSecond()
-		signal.Stop(sigChan)
+		defer signal.Stop(sigChan)
+		for _, f := range []func(){onFirst, onSecond} {
+			select {
+			case <-sigChan:
+				f()
+			case <-done:
+				return
+			}
+		}
 	}()
+	return sync.OnceFunc(func() {
+		signal.Stop(sigChan)
+		close(done)
+	})
 }
 
 // listen opens the proxy's listening socket on cfg.ProxyPort, on all
-// interfaces.
-func listen() (net.Listener, error) {
+// interfaces. It is a variable so tests can hand run a listener they hold
+// already, rather than a port another process could take before run binds it.
+var listen = func() (net.Listener, error) {
 	return net.Listen("tcp", fmt.Sprintf(":%d", cfg.ProxyPort))
 }
 
 // runProxy serves the proxy on ln until stop is done (see serve).
 func runProxy(stop, force context.Context, ln net.Listener) error {
-	server := &http.Server{
+	fmt.Fprintln(out, "Press Ctrl+C to stop")
+	return serve(stop, force, newServer(), ln, shutdownTimeout)
+}
+
+// newServer returns the proxy's HTTP server.
+func newServer() *http.Server {
+	return &http.Server{
 		Handler: http.HandlerFunc(handleRequest),
 		// No ReadTimeout/WriteTimeout: generations can take minutes, and an
 		// expiring ReadTimeout cancels the request context mid-response.
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		// Clients get the same header limit as the upstream instead of Go's
+		// default of 1 MiB; larger requests are answered with 431.
+		MaxHeaderBytes: maxHeaderBytes,
+		ErrorLog:       errorLog,
 	}
-	fmt.Println("Press Ctrl+C to stop")
-	return serve(stop, force, server, ln, shutdownTimeout)
 }
 
 // serve runs server on ln until stop is done, then shuts it down gracefully:
@@ -915,13 +981,13 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
-// Limits on upstream response headers. Real LLM servers send a few hundred
-// bytes; Go's default allows 10 MiB of headers, and parsing a Content-Type
-// with thousands of MIME parameters allocates a map for each, before the
-// body capture limits apply.
+// Limits on headers. Real LLM servers and clients send a few hundred bytes;
+// Go's default allows 10 MiB of response headers (1 MiB of request headers),
+// and parsing a Content-Type with thousands of MIME parameters allocates a
+// map for each, before the body capture limits apply.
 const (
-	maxResponseHeaderBytes = 64 << 10
-	maxContentTypeBytes    = 1 << 10
+	maxHeaderBytes      = 64 << 10
+	maxContentTypeBytes = 1 << 10
 )
 
 // upstreamTransport carries all requests to the upstream: proxied requests
@@ -936,7 +1002,7 @@ func newUpstreamTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
 	t.MaxIdleConnsPerHost = 16
-	t.MaxResponseHeaderBytes = maxResponseHeaderBytes
+	t.MaxResponseHeaderBytes = maxHeaderBytes
 	return t
 }
 
@@ -960,7 +1026,24 @@ func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
 		FlushInterval:  -1,
 		ModifyResponse: meterResponse,
 		ErrorHandler:   proxyError,
+		ErrorLog:       errorLog,
 	}
+}
+
+// errorLog receives the errors net/http and ReverseProxy log themselves
+// (such as an upstream read error in the middle of a body, or a client's
+// failed TLS handshake), which would otherwise go to stderr unescaped.
+var errorLog = log.New(errorLogWriter{}, "", 0)
+
+// errorLogWriter prints each message written to it to out as an [ERROR]
+// line, escaped since it can hold text from clients or the upstream.
+// log.Logger writes each message in one call.
+type errorLogWriter struct{}
+
+func (errorLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimSuffix(string(p), "\n")
+	fmt.Fprintf(out, "[ERROR] %s\n", escapeControls(msg))
+	return len(p), nil
 }
 
 // meterResponse wraps the upstream response body so metrics are recorded
@@ -1781,32 +1864,19 @@ func updateGlobalMetrics(data MetricsData) metricsSnapshot {
 
 	metrics.QueryCount++
 	metrics.TotalTokens += int64(data.TotalTokens)
-	metrics.TokensPerSecond = data.TokensPerSecond
-	if data.ModelName != "" {
-		metrics.ModelName = data.ModelName
-	}
+	metrics.TotalDuration += data.Duration
 
-	// Running average of time per query
-	metrics.AvgTimePerQuery += (data.Duration - metrics.AvgTimePerQuery) / time.Duration(metrics.QueryCount)
-
-	// Add to history
-	metrics.History = append(metrics.History, MetricsHistoryPoint{
-		Timestamp:    time.Now(),
-		TokensPerSec: data.TokensPerSecond,
-		TotalTokens:  data.TotalTokens,
-		Duration:     data.Duration,
-	})
-
-	// Keep only the last N points
+	// Keep only the last N rates
+	metrics.History = append(metrics.History, data.TokensPerSecond)
 	if len(metrics.History) > cfg.Metrics.HistoryPoints {
 		metrics.History = metrics.History[len(metrics.History)-cfg.Metrics.HistoryPoints:]
 	}
 
 	var tpsSum float64
 	var tpsCount int
-	for _, h := range metrics.History {
-		if h.TokensPerSec > 0 {
-			tpsSum += h.TokensPerSec
+	for _, tps := range metrics.History {
+		if tps > 0 {
+			tpsSum += tps
 			tpsCount++
 		}
 	}
@@ -1814,7 +1884,7 @@ func updateGlobalMetrics(data MetricsData) metricsSnapshot {
 	snap := metricsSnapshot{
 		QueryCount:      metrics.QueryCount,
 		TotalTokens:     metrics.TotalTokens,
-		AvgTimePerQuery: metrics.AvgTimePerQuery,
+		AvgTimePerQuery: metrics.TotalDuration / time.Duration(metrics.QueryCount),
 	}
 	if tpsCount > 0 {
 		snap.AvgTokensPerSec = tpsSum / float64(tpsCount)

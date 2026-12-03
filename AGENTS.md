@@ -3,7 +3,7 @@
 Guide for AI agents and developers maintaining `metrics_proxy`. Usage and
 configuration for users are in `README.md`, runtime settings in `config.yaml`,
 manual tests (real servers, Windows) in `TESTING.md`, and the threat model and
-security invariants in `SECURITY.md`. `CLAUDE.md` includes this file.
+security invariants in `SECURITY.md`.
 
 ## 1. Overview
 
@@ -44,7 +44,10 @@ go test -run '^$' -fuzz='^FuzzCaptureSplit$' -fuzztime=30s .   # one target per 
 
 ## 3. Testing
 
-- Tests start a fake upstream and the proxy with `httptest`. `startProxy()`
+- Tests start a fake upstream and the proxy with `httptest`. `run()` tests
+  (`TestRun*`) start the whole program with a config file in `t.TempDir()`, a
+  listener from `holdListener()` and a context whose end stops it. Never
+  close a listener to reuse its port: another process can take it first. `startProxy()`
   resets the global state (`cfg`, `metrics`, `proxy`, `out`, `csvLog`);
   shutdown tests run `serve()` with their own contexts via `startServe()`.
 - Metrics are recorded on the proxy's goroutine, so never assert right after a
@@ -66,7 +69,8 @@ go test -run '^$' -fuzz='^FuzzCaptureSplit$' -fuzztime=30s .   # one target per 
   `hasDotDotSegment`, `cleanPath`, `isManagementEndpoint`, `offersUpgrade`,
   `refuseManagement`, `escapeControls`, `csvText`, `startsFormula`) and the
   captures and parsers at 100% coverage. Deliberately uncovered: `main()`,
-  `setupSignalHandling` and the no-`requestInfo` branch in `meterResponse`.
+  the signal-receiving branch of `setupSignalHandling` and the
+  no-`requestInfo` branch in `meterResponse`.
 - Under WSL2, a connection to a closed loopback port can hang instead of being
   refused, so `TestUpstreamUnavailable` and `TestLogEscapesControlCharacters`
   take ~30 s each. Tests waiting for a listener to close use
@@ -76,9 +80,15 @@ go test -run '^$' -fuzz='^FuzzCaptureSplit$' -fuzztime=30s .   # one target per 
 
 Remove an item once done.
 
-1. **`testing/synctest`** for the shutdown and streaming tests instead of
-   `waitFor` polling and real timeouts; `t.Context()` where a test needs no
-   cancel of its own.
+1. **Faster, deterministic tests**: `testing/synctest` for the shutdown and
+   streaming tests (`TestStreamWaitsCountUpstreamOnly`,
+   `TestStreamTimeFromFirstOutput`, the `serve` timeout tests) instead of
+   `waitFor` polling, real sleeps and loose rate bounds; `t.Context()` where
+   a test needs no cancel of its own. Keep one real closed-port check in
+   `TestUpstreamUnavailable`, but give `testEscapedUpstreamError` a
+   fast-failing transport so it doesn't wait ~30 s under WSL2. With that,
+   replace `serve()`'s 10 ms polling of `inFlight` after `server.Close()`
+   with a `sync.WaitGroup` (or done channel) raced against the 2 s limit.
 2. **Windows in CI**: a `windows-latest` job running `go test ./...` (no
    `-race`, no coverage upload), automating the path, CSV and
    refused-connection items of `TESTING.md`. Possibly `macos-latest` too.
@@ -86,14 +96,31 @@ Remove an item once done.
    (Ollama `{"error": …}` as JSON and mid-stream), embeddings (`/api/embed`,
    `/v1/embeddings`; they count as queries, pin that in the test), tool-call
    and reasoning-model streams, legacy `/v1/completions`.
-4. Optional: `BenchmarkSSECapture` with `b.Loop()` over
+4. **Recording edge cases**, best done with the error captures of item 3:
+   - Non-2xx responses whose JSON error body has a `model` field count as
+     queries (`hasInference()` ignores the status). Log `status >= 400`
+     without tokens or TPS as a `[Proxy]` line instead.
+   - The CSV writes reported `0` tokens as an empty cell, like unreported
+     ones, while the status line shows `0 out` (embeddings, empty
+     generations). Telling them apart needs `merge()` to track which fields
+     were present, since `setFirstPositive` ignores zeros.
+   - `completeDerived()` keeps a `usage.total_tokens` from an earlier event
+     even if a later one changes the prompt/completion counts through
+     `stats` or `eval_count` fields. No known upstream mixes them.
+5. Optional: `BenchmarkSSECapture` with `b.Loop()` over
    `lm_v1_chat_stream.sse`, and a one-off mutation-testing run.
+6. To consider: a `proxy_host` setting (default all interfaces) to bind
+   only `127.0.0.1` when clients run on the same machine; and computing the
+   normalized `os.Hostname()` (trailing dot stripped like `hostName()`) and
+   the `api_endpoints`/`allowed_hosts` matchers once at startup instead of
+   per request.
 
 ## 4. CI and tooling
 
 - **CI** (`ci.yml`; pushes to `main`, pull requests, weekly, manual): gofmt,
-  `go mod verify`, vet and `go test -race` with coverage on the Go version from
-  `go.mod` and on `stable`; golangci-lint and govulncheck on `stable`. The
+  `go mod verify`, vet, `go test -race` with coverage and a 32-bit
+  (`GOARCH=386`) `go test` on the Go version from `go.mod` and on `stable`;
+  golangci-lint and govulncheck on `stable`. The
   `stable` test job uploads coverage to SonarQube Cloud, except for forks and
   Dependabot (no `SONAR_TOKEN`) and scheduled/manual runs. The `fuzz` job
   fuzzes each target for 30 s on scheduled and manual runs only and uploads
@@ -108,21 +135,33 @@ Remove an item once done.
     move loop bodies and checks into named helpers.
   - Defer a context's cancel in the function that creates it (`godre:S8188`).
   - `defer resp.Body.Close()` right after the error check (`godre:S8208`).
-  - Derive contexts from an existing one (`go:S8239`). In `main`, `stop` is
+  - Derive contexts from an existing one (`go:S8239`). In `run`, `stop` is
     derived from `force` on purpose: the reverse would let the first signal
     skip the graceful wait.
-- **golangci-lint** must report 0 issues. Discard deliberately ignored errors
+- **golangci-lint** (`.golangci.yml`: the standard linters plus `gocognit`
+  at SonarQube's limit of 15 and `bodyclose` outside tests) must report 0
+  issues. `gocognit` counts closures into the enclosing function, unlike
+  SonarQube, so it can be stricter. Discard deliberately ignored errors
   explicitly with a reason (`_ = f() // why`) instead of `//nolint`; the one
   exception is `<-errc` in `serve()`, which keeps `//nolint:errcheck`.
 - **CodeQL** runs as GitHub's default setup (no workflow file).
 
 ## 5. Architecture
 
-### Startup (`main`)
+### Startup (`run`)
+
+`main()` only calls `run(ctx, args, stdout, stderr)` and exits with the status
+it returns (0, 1 for startup and runtime errors, 2 for bad flags). `run`
+returns rather than calling `os.Exit`, so its deferred cleanup (listener, CSV
+file, signal handler) always runs. Fatal errors go to stderr; the banner and
+per-request lines to stdout through `out`. Its context ending forces a
+shutdown like a second signal (tests use it).
 
 1. `parseFlags()`: `--config` (default `config.yaml`, relative to the working
-   directory) and `--csv`. Positional arguments are an error. Document flags
-   GNU-style (`--name`).
+   directory), `--csv` and `--version` (prints `versionString()`, from
+   `debug.ReadBuildInfo()`: module version stamped from git, commit,
+   `modified`, Go version; also shown as `[DEBUG] build:`). Positional
+   arguments are an error. Document flags GNU-style (`--name`).
 2. `loadConfig()` / `parseConfig()`: strict decoding (`decodeConfig()`: known
    fields, unique keys, a single document), then defaults, then
    `Config.validate()`, which returns the first problem. `forward_unmatched` is
@@ -131,15 +170,18 @@ Remove an item once done.
    a yaml upgrade breaks it, update the error example in `README.md` too.
 3. `setupSignalHandling()`: the first `SIGINT`/`SIGTERM` cancels `stop`
    (graceful), the second `force`; a third uses Go's default handling. It runs
-   before the probe below, so Ctrl+C can cancel that.
+   before the probe below, so Ctrl+C can cancel that, and returns a function
+   that `run` defers to release the signals.
 4. `listen()` binds the port before the banner, so a port in use fails early.
    Then `setupCSVLog()` opens the CSV (append, `0600`, header if empty), and
    `detectBackend(stop, …)` probes `/api/version`, `/api/v1/models`,
    `/v1/models` (2 s timeout, no redirects, checks for a known JSON key since
    LM Studio answers unknown paths with `200`). The probe only affects the
    banner.
-5. `runProxy()` → `serve()`. The server has only `ReadHeaderTimeout` and
-   `IdleTimeout`: generations can take minutes.
+5. `runProxy()` → `serve()` with `newServer()`, which has only
+   `ReadHeaderTimeout` and `IdleTimeout` (generations can take minutes),
+   `MaxHeaderBytes` of 64 KiB (`maxHeaderBytes`, as for the upstream; more
+   gets `431`) and `errorLog`.
 
 ### Request routing (`handleRequest`)
 
@@ -173,6 +215,10 @@ line:
   and drops `Accept-Encoding` so bodies arrive uncompressed for inspection.
 - `upstreamTransport` (shared with `detectBackend()`): `Proxy: nil` (ignore
   `HTTP_PROXY`), `MaxIdleConnsPerHost: 16`, `MaxResponseHeaderBytes` 64 KiB.
+- `errorLog` is the `ErrorLog` of the `ReverseProxy` and the `http.Server`:
+  messages they log themselves (a read error in the middle of a body, a
+  failed TLS handshake) become escaped `[ERROR]` lines on `out` instead of
+  going to stderr through `log.Default()`.
 - `FlushInterval: -1` so streamed tokens reach the client at once.
 - `proxyError` logs `[ERROR]` and answers `502`.
 
@@ -227,8 +273,11 @@ line:
 ### Recording (`recordQuery`)
 
 - Responses without model, tokens or TPS are logged, not counted.
-- `updateGlobalMetrics()` updates `metrics` under `metrics.mu` and returns a
-  snapshot; `displayMetrics()` prints it without the lock.
+- `metrics` holds only what the status line needs: query count, total
+  tokens, total duration (the average is computed from it) and the TPS of the
+  last `history_points` queries. `updateGlobalMetrics()` updates it under
+  `metrics.mu` and returns a snapshot; `displayMetrics()` prints it without
+  the lock.
 - `csvRecorder.record()` (own mutex) encodes each row with a fresh
   `csv.Writer` and writes it in one `Write`, so one failed write doesn't stop
   later rows. After a partial write, `dropPartial()` truncates those bytes

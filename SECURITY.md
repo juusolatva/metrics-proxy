@@ -22,7 +22,7 @@ Please include:
 
 - A description of the issue and its potential impact
 - Steps to reproduce, or a proof of concept
-- Affected version, commit, or configuration
+- Affected version (`metrics_proxy --version` prints it), commit, or configuration
 
 ## What to Expect
 
