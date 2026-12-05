@@ -44,7 +44,7 @@ type csvFile interface {
 // The returned function closes it. An empty path (no --csv) opens nothing.
 func setupCSVLog(path string) (func(), error) {
 	if path == "" {
-		return func() {}, nil
+		return func() { /* nothing was opened */ }, nil
 	}
 	rec, err := openCSVLog(path)
 	if err != nil {

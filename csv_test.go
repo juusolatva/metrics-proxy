@@ -290,8 +290,8 @@ func TestCSVRefusesRowsUntilPartialRowDropped(t *testing.T) {
 
 // --csv opens the file as csvLog, announces it and returns its closer.
 func TestSetupCSVLog(t *testing.T) {
-	logs := &syncBuffer{}
-	out, csvLog = logs, nil
+	logs := captureOut(t)
+	csvLog = nil
 	t.Cleanup(func() { csvLog = nil })
 	path := filepath.Join(t.TempDir(), "stats.csv")
 	closeCSV, err := setupCSVLog(path)
@@ -312,8 +312,8 @@ func TestSetupCSVLog(t *testing.T) {
 
 // Without --csv nothing is opened or announced.
 func TestSetupCSVLogWithoutPath(t *testing.T) {
-	logs := &syncBuffer{}
-	out, csvLog = logs, nil
+	logs := captureOut(t)
+	csvLog = nil
 	closeCSV, err := setupCSVLog("")
 	if err != nil {
 		t.Fatal(err)

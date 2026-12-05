@@ -78,12 +78,21 @@ func startUpstream(t *testing.T, h http.Handler) *url.URL {
 	return u
 }
 
+// captureOut points out at a new buffer until the test ends and returns it.
+func captureOut(t *testing.T) *syncBuffer {
+	t.Helper()
+	saved := out
+	t.Cleanup(func() { out = saved })
+	logs := &syncBuffer{}
+	out = logs
+	return logs
+}
+
 // startProxy resets global state and starts a proxy forwarding to target.
 // It returns the proxy server and the buffer receiving its status output.
 func startProxy(t *testing.T, target *url.URL) (*httptest.Server, *syncBuffer) {
 	t.Helper()
-	logs := &syncBuffer{}
-	out = logs
+	logs := captureOut(t)
 	cfg = Config{
 		APIEndpoints: []string{"/v1/*", "/api/v1/*"},
 		Metrics:      MetricsConfig{HistoryPoints: 10},
