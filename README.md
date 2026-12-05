@@ -295,4 +295,4 @@ maintain the code, [TESTING.md](TESTING.md) the manual tests, and
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+[MIT](LICENSE)
