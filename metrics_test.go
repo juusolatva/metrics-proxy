@@ -101,7 +101,7 @@ func TestFormatMetricsLineMarksEstimatedTPS(t *testing.T) {
 		{false, "| TPS: 40.00 |"},
 		{true, "| TPS: 40.00 (est.) |"},
 	} {
-		line := formatMetricsLine(time.Now(), info, 200, MetricsData{TokensPerSecond: 40, TPSEstimated: tt.est}, snap, true)
+		line := formatMetricsLine(queryRecord{at: time.Now(), info: info, status: 200, data: MetricsData{TokensPerSecond: 40, TPSEstimated: tt.est}, complete: true}, snap)
 		if !strings.Contains(line, tt.want) {
 			t.Errorf("estimated=%v: line %q does not contain %q", tt.est, line, tt.want)
 		}
@@ -118,7 +118,7 @@ func TestFormatMetricsLineTokens(t *testing.T) {
 		{MetricsData{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7}, "| Tokens: 5 in / 2 out |"},
 		{MetricsData{TotalTokens: 7}, "| Tokens: 7 |"}, // only a total reported
 	} {
-		if line := formatMetricsLine(time.Now(), info, 200, tt.data, snap, true); !strings.Contains(line, tt.want) {
+		if line := formatMetricsLine(queryRecord{at: time.Now(), info: info, status: 200, data: tt.data, complete: true}, snap); !strings.Contains(line, tt.want) {
 			t.Errorf("%+v: line %q does not contain %q", tt.data, line, tt.want)
 		}
 	}

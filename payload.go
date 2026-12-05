@@ -37,23 +37,11 @@ const (
 // v0 (/api/v0/*) and v1 (/api/v1/*), and Ollama's native API (/api/*), as
 // JSON bodies, SSE events and NDJSON lines.
 type llmPayload struct {
-	Model           string `json:"model"`             // OpenAI-compatible, API v0
-	ModelInstanceID string `json:"model_instance_id"` // API v1
-	Usage           *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		InputTokens      int `json:"input_tokens"`  // OpenAI Responses API
-		OutputTokens     int `json:"output_tokens"` // OpenAI Responses API
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage"`
-	Stats *struct {
-		TokensPerSecond         float64 `json:"tokens_per_second"`
-		TimeToFirstToken        float64 `json:"time_to_first_token"`         // API v0
-		TimeToFirstTokenSeconds float64 `json:"time_to_first_token_seconds"` // API v1
-		InputTokens             int     `json:"input_tokens"`                // API v1
-		TotalOutputTokens       int     `json:"total_output_tokens"`         // API v1
-	} `json:"stats"`
-	Timings *struct {
+	Model           string        `json:"model"`             // OpenAI-compatible, API v0
+	ModelInstanceID string        `json:"model_instance_id"` // API v1
+	Usage           *payloadUsage `json:"usage"`
+	Stats           *payloadStats `json:"stats"`
+	Timings         *struct {
 		PredictedPerSecond float64 `json:"predicted_per_second"`
 	} `json:"timings"` // Ollama OpenAI-compatible
 	PromptEvalCount int   `json:"prompt_eval_count"` // Ollama native
@@ -71,6 +59,24 @@ type llmPayload struct {
 	// unrelated field of the same name doesn't fail the whole parse.
 	Result   json.RawMessage `json:"result"`
 	Response json.RawMessage `json:"response"`
+}
+
+// payloadUsage is the token usage of OpenAI-compatible responses.
+type payloadUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	InputTokens      int `json:"input_tokens"`  // OpenAI Responses API
+	OutputTokens     int `json:"output_tokens"` // OpenAI Responses API
+	TotalTokens      int `json:"total_tokens"`
+}
+
+// payloadStats are the statistics of LM Studio's native API.
+type payloadStats struct {
+	TokensPerSecond         float64 `json:"tokens_per_second"`
+	TimeToFirstToken        float64 `json:"time_to_first_token"`         // API v0
+	TimeToFirstTokenSeconds float64 `json:"time_to_first_token_seconds"` // API v1
+	InputTokens             int     `json:"input_tokens"`                // API v1
+	TotalOutputTokens       int     `json:"total_output_tokens"`         // API v1
 }
 
 // outputFields are the fields of an OpenAI chunk's delta or an Ollama
@@ -185,10 +191,7 @@ func (d *MetricsData) mergeJSONPayload(raw []byte, depth int, remaining *int) (*
 	}
 	*remaining -= len(raw)
 	var p llmPayload
-	var typeErr *json.UnmarshalTypeError
-	err := json.Unmarshal(raw, &p)
-	// A type error without a field is the document itself (array, string, ...).
-	if err != nil && (!errors.As(err, &typeErr) || typeErr.Field == "") {
+	if err := json.Unmarshal(raw, &p); err != nil && !isFieldTypeError(err) {
 		return nil, false
 	}
 	d.merge(&p)
@@ -198,6 +201,14 @@ func (d *MetricsData) mergeJSONPayload(raw []byte, depth int, remaining *int) (*
 		}
 	}
 	return &p, true
+}
+
+// isFieldTypeError reports whether err is only a field of the wrong type,
+// which leaves the other fields decoded. A type error without a field is the
+// document itself (array, string, ...).
+func isFieldTypeError(err error) bool {
+	var typeErr *json.UnmarshalTypeError
+	return errors.As(err, &typeErr) && typeErr.Field != ""
 }
 
 // merge applies the metrics in p to d. Fields p reports override those already
@@ -218,6 +229,12 @@ const (
 // plausibleTPS reports whether v is a usable tokens-per-second value.
 func plausibleTPS(v float64) bool { return v > 0 && v <= maxTokensPerSecond }
 
+// plausibleTokens reports whether n is a usable token count.
+func plausibleTokens(n int) bool { return n > 0 && n <= maxTokenCount }
+
+// plausibleTTFT reports whether s is a usable time to first token in seconds.
+func plausibleTTFT(s float64) bool { return s > 0 && s <= maxTTFTSeconds }
+
 func (d *MetricsData) merge(p *llmPayload) {
 	if p.Model != "" {
 		d.ModelName = p.Model
@@ -225,30 +242,47 @@ func (d *MetricsData) merge(p *llmPayload) {
 	if p.ModelInstanceID != "" {
 		d.ModelName = p.ModelInstanceID
 	}
-	if u := p.Usage; u != nil {
-		setFirstPositive(&d.PromptTokens, u.PromptTokens, u.InputTokens)
-		setFirstPositive(&d.CompletionTokens, u.CompletionTokens, u.OutputTokens)
-		setFirstPositive(&d.TotalTokens, u.TotalTokens)
+	if p.Usage != nil {
+		d.mergeUsage(p.Usage)
 	}
-	if s := p.Stats; s != nil {
-		if plausibleTPS(s.TokensPerSecond) {
-			d.TokensPerSecond = s.TokensPerSecond
-		}
-		if ttft := max(s.TimeToFirstToken, s.TimeToFirstTokenSeconds); ttft > 0 && ttft <= maxTTFTSeconds {
-			d.TimeToFirstToken = time.Duration(ttft * float64(time.Second))
-		}
-		setFirstPositive(&d.PromptTokens, s.InputTokens)
-		setFirstPositive(&d.CompletionTokens, s.TotalOutputTokens)
+	if p.Stats != nil {
+		d.mergeStats(p.Stats)
 	}
 	if t := p.Timings; t != nil && plausibleTPS(t.PredictedPerSecond) {
 		d.TokensPerSecond = t.PredictedPerSecond
 	}
+	d.mergeOllama(p)
+}
+
+// mergeUsage applies an OpenAI-compatible usage object.
+func (d *MetricsData) mergeUsage(u *payloadUsage) {
+	setFirstPositive(&d.PromptTokens, u.PromptTokens, u.InputTokens)
+	setFirstPositive(&d.CompletionTokens, u.CompletionTokens, u.OutputTokens)
+	setFirstPositive(&d.TotalTokens, u.TotalTokens)
+}
+
+// mergeStats applies LM Studio's native stats object.
+func (d *MetricsData) mergeStats(s *payloadStats) {
+	if plausibleTPS(s.TokensPerSecond) {
+		d.TokensPerSecond = s.TokensPerSecond
+	}
+	if ttft := max(s.TimeToFirstToken, s.TimeToFirstTokenSeconds); plausibleTTFT(ttft) {
+		d.TimeToFirstToken = time.Duration(ttft * float64(time.Second))
+	}
+	setFirstPositive(&d.PromptTokens, s.InputTokens)
+	setFirstPositive(&d.CompletionTokens, s.TotalOutputTokens)
+}
+
+// mergeOllama applies Ollama's native counts, and the rate from its
+// generation time.
+func (d *MetricsData) mergeOllama(p *llmPayload) {
 	setFirstPositive(&d.PromptTokens, p.PromptEvalCount)
 	setFirstPositive(&d.CompletionTokens, p.EvalCount)
-	if p.EvalCount > 0 && p.EvalCount <= maxTokenCount && p.EvalDuration > 0 {
-		if tps := float64(p.EvalCount) / time.Duration(p.EvalDuration).Seconds(); plausibleTPS(tps) {
-			d.TokensPerSecond = tps
-		}
+	if !plausibleTokens(p.EvalCount) || p.EvalDuration <= 0 {
+		return
+	}
+	if tps := float64(p.EvalCount) / time.Duration(p.EvalDuration).Seconds(); plausibleTPS(tps) {
+		d.TokensPerSecond = tps
 	}
 }
 
@@ -256,7 +290,7 @@ func (d *MetricsData) merge(p *llmPayload) {
 // maxTokenCount, leaving it unchanged if there is none.
 func setFirstPositive(dst *int, vals ...int) {
 	for _, v := range vals {
-		if v > 0 && v <= maxTokenCount {
+		if plausibleTokens(v) {
 			*dst = v
 			return
 		}
@@ -275,17 +309,7 @@ func (d *MetricsData) completeDerived(streamTime time.Duration) (basis string) {
 		return ""
 	}
 
-	// Estimate generation time; for non-streamed responses without a
-	// reported time to first token this includes prompt processing.
-	genTime := d.Duration
-	basis = "completion tokens / request duration (includes prompt processing)"
-	if d.TimeToFirstToken > 0 && d.TimeToFirstToken < genTime {
-		genTime -= d.TimeToFirstToken
-		basis = "completion tokens / (request duration - time to first token)"
-	} else if streamTime > 0 {
-		genTime = streamTime
-		basis = "completion tokens / stream time (see body ended)"
-	}
+	genTime, basis := d.generationTime(streamTime)
 	if genTime <= 0 {
 		return ""
 	}
@@ -296,6 +320,20 @@ func (d *MetricsData) completeDerived(streamTime time.Duration) (basis string) {
 	d.TokensPerSecond = tps
 	d.TPSEstimated = true
 	return basis
+}
+
+// generationTime estimates how long the completion tokens took to generate,
+// and describes the estimate. For non-streamed responses without a reported
+// time to first token it includes prompt processing.
+func (d *MetricsData) generationTime(streamTime time.Duration) (time.Duration, string) {
+	switch {
+	case d.TimeToFirstToken > 0 && d.TimeToFirstToken < d.Duration:
+		return d.Duration - d.TimeToFirstToken, "completion tokens / (request duration - time to first token)"
+	case streamTime > 0:
+		return streamTime, "completion tokens / stream time (see body ended)"
+	default:
+		return d.Duration, "completion tokens / request duration (includes prompt processing)"
+	}
 }
 
 // hasInference reports whether d describes a model query rather than, for

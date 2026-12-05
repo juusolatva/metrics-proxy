@@ -363,3 +363,22 @@ func TestDetectBackend(t *testing.T) {
 		t.Errorf("unreachable upstream: detectBackend() = %q, want \"\"", got)
 	}
 }
+
+// The banner names the detected server, or says that none was detected.
+func TestAnnounceUpstream(t *testing.T) {
+	ollama := startUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"version":"0.40.2"}`)
+	}))
+	unknown := startUpstream(t, http.NotFoundHandler())
+	for target, want := range map[*url.URL]string{
+		ollama:  "Forwarding to Ollama at " + ollama.Host + "\n",
+		unknown: "Forwarding to upstream at " + unknown.Host + " (server type not detected)\n",
+	} {
+		logs := &syncBuffer{}
+		out = logs
+		announceUpstream(t.Context(), target)
+		if got := logs.String(); got != want {
+			t.Errorf("announceUpstream() printed %q, want %q", got, want)
+		}
+	}
+}

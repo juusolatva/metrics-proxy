@@ -38,7 +38,7 @@ const (
 // "/./v1/chat" are metered like "/v1/chat".
 func isAPIEndpoint(raw string) bool {
 	p := cleanPath(raw)
-	if p != "/" && (strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, `\`)) {
+	if p != "/" && hasTrailingSeparator(raw) {
 		p += "/"
 	}
 	for _, pattern := range cfg.APIEndpoints {
@@ -47,6 +47,12 @@ func isAPIEndpoint(raw string) bool {
 		}
 	}
 	return false
+}
+
+// hasTrailingSeparator reports whether p ends in a path separator; a
+// backslash counts, as in cleanPath.
+func hasTrailingSeparator(p string) bool {
+	return strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`)
 }
 
 // requestInfo describes an incoming request; it travels to the response
@@ -67,20 +73,7 @@ type requestInfoKey struct{}
 
 // handleRequest processes incoming requests
 func handleRequest(w http.ResponseWriter, r *http.Request) {
-	if !hasPathTarget(r.URL) {
-		fmt.Fprintf(out, "[Proxy] Rejected %s %s: request target is not a path\n", r.Method, escapeControls(redactedTarget(r.URL)))
-		http.Error(w, "Bad Request: request target is not a path", http.StatusBadRequest)
-		return
-	}
-	if host := hostName(r.Host); !allowedHost(host) {
-		fmt.Fprintf(out, "[Proxy] Rejected %s %s: Host %q not allowed (add %q to allowed_hosts if clients use this name)\n",
-			r.Method, escapeControls(r.URL.Path), r.Host, host)
-		http.Error(w, "Forbidden: Host not allowed", http.StatusForbidden)
-		return
-	}
-	if hasDotDotSegment(r.URL.Path) {
-		fmt.Fprintf(out, "[Proxy] Rejected %s %s: \"..\" segment in path\n", r.Method, escapeControls(r.URL.Path))
-		http.Error(w, `Bad Request: ".." segment in path`, http.StatusBadRequest)
+	if rejectRequest(w, r) {
 		return
 	}
 	if !cfg.ForwardManagement && refuseManagement(w, r) {
@@ -103,6 +96,29 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := context.WithValue(r.Context(), requestInfoKey{}, info)
 	proxy.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// rejectRequest refuses r, in every configuration, if its target isn't a
+// path, its Host isn't allowed or its path has a ".." segment, and reports
+// whether it did.
+func rejectRequest(w http.ResponseWriter, r *http.Request) bool {
+	if !hasPathTarget(r.URL) {
+		fmt.Fprintf(out, "[Proxy] Rejected %s %s: request target is not a path\n", r.Method, escapeControls(redactedTarget(r.URL)))
+		http.Error(w, "Bad Request: request target is not a path", http.StatusBadRequest)
+		return true
+	}
+	if host := hostName(r.Host); !allowedHost(host) {
+		fmt.Fprintf(out, "[Proxy] Rejected %s %s: Host %q not allowed (add %q to allowed_hosts if clients use this name)\n",
+			r.Method, escapeControls(r.URL.Path), r.Host, host)
+		http.Error(w, "Forbidden: Host not allowed", http.StatusForbidden)
+		return true
+	}
+	if hasDotDotSegment(r.URL.Path) {
+		fmt.Fprintf(out, "[Proxy] Rejected %s %s: \"..\" segment in path\n", r.Method, escapeControls(r.URL.Path))
+		http.Error(w, `Bad Request: ".." segment in path`, http.StatusBadRequest)
+		return true
+	}
+	return false
 }
 
 // Limits on headers. Real LLM servers and clients send a few hundred bytes;
@@ -324,7 +340,15 @@ func (b *meteredBody) finish() {
 
 // debugSummary explains how the metrics of a finished body were obtained.
 func (b *meteredBody) debugSummary(data MetricsData, streamTime time.Duration, basis string) {
-	id := b.info.id
+	debugf("req %d: body ended %s after %d bytes", b.info.id, b.endDescription(streamTime), b.bytes)
+	if b.capture != nil {
+		b.debugCapture(data, basis)
+	}
+}
+
+// endDescription says how the body ended and, if it was streamed, over what
+// time.
+func (b *meteredBody) endDescription(streamTime time.Duration) string {
 	ended := "at EOF"
 	switch {
 	case b.eof:
@@ -342,11 +366,12 @@ func (b *meteredBody) debugSummary(data MetricsData, streamTime time.Duration, b
 		}
 		ended += fmt.Sprintf(", stream time %.2fs from the %s", streamTime.Seconds(), from)
 	}
-	debugf("req %d: body ended %s after %d bytes", id, ended, b.bytes)
-	if b.capture == nil {
-		return
-	}
+	return ended
+}
 
+// debugCapture explains what the capture found in the body.
+func (b *meteredBody) debugCapture(data MetricsData, basis string) {
+	id := b.info.id
 	d := b.capture.diag()
 	debugf("req %d: parsed as %s: %d JSON document(s), %d invalid, %d skipped as larger than %d MiB",
 		id, d.name, d.documents, d.invalid, d.oversized, maxCaptureBytes>>20)
@@ -359,10 +384,16 @@ func (b *meteredBody) debugSummary(data MetricsData, streamTime time.Duration, b
 	}
 	if !data.hasInference() {
 		debugf("req %d: no model, token or rate fields found; not counted as a query", id)
-	} else if d.name == "SSE" && data.TotalTokens == 0 && b.eof {
-		// Not before EOF: usage comes in the last events, which may not have arrived.
+	} else if b.streamLacksUsage(d, data) {
 		debugf("req %d: stream has no token usage%s", id, usageHint(b.info.path))
 	}
+}
+
+// streamLacksUsage reports whether a complete SSE stream reported no token
+// usage. Not before EOF: usage comes in the last events, which may not have
+// arrived.
+func (b *meteredBody) streamLacksUsage(d captureDiag, data MetricsData) bool {
+	return d.name == "SSE" && data.TotalTokens == 0 && b.eof
 }
 
 // usageHint explains a missing token usage in a complete SSE stream from
@@ -375,6 +406,16 @@ func usageHint(p string) string {
 	return ""
 }
 
+// queryRecord is one recorded query, as the status line and the CSV row
+// show it. complete is false for a body that ended before EOF.
+type queryRecord struct {
+	at       time.Time
+	info     *requestInfo
+	status   int
+	data     MetricsData
+	complete bool
+}
+
 // recordQuery updates the global metrics and prints a status line. Responses
 // without inference data (model listings, errors, ...) are only logged.
 func recordQuery(info *requestInfo, status int, data MetricsData, complete bool) {
@@ -384,11 +425,11 @@ func recordQuery(info *requestInfo, status int, data MetricsData, complete bool)
 		return
 	}
 
-	now := time.Now()
+	q := queryRecord{at: time.Now(), info: info, status: status, data: data, complete: complete}
 	snap := updateGlobalMetrics(data)
-	displayMetrics(now, info, status, data, snap, complete)
+	displayMetrics(q, snap)
 	if csvLog != nil {
-		if err := csvLog.record(now, info, status, data, complete); err != nil {
+		if err := csvLog.record(q); err != nil {
 			fmt.Fprintf(out, "[ERROR] writing CSV: %v\n", err)
 		}
 	}

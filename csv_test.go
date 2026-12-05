@@ -42,14 +42,14 @@ func TestCSVLogAppendsWithSingleHeader(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, d := range rows {
-			if err := rec.record(now, info, 200, d, d.TotalTokens > 0); err != nil {
+			if err := rec.record(queryRecord{at: now, info: info, status: 200, data: d, complete: d.TotalTokens > 0}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if err := rec.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := rec.record(now, info, 200, sparse, true); err != nil {
+		if err := rec.record(queryRecord{at: now, info: info, status: 200, data: sparse, complete: true}); err != nil {
 			t.Errorf("record after Close = %v, want it silently dropped", err)
 		}
 	}
@@ -85,7 +85,7 @@ func TestCSVNeutralizesUntrustedText(t *testing.T) {
 	}
 	for _, tt := range values {
 		info := &requestInfo{method: tt.raw, path: tt.raw}
-		if err := rec.record(time.Now(), info, 200, MetricsData{ModelName: tt.raw}, true); err != nil {
+		if err := rec.record(queryRecord{at: time.Now(), info: info, status: 200, data: MetricsData{ModelName: tt.raw}, complete: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -235,7 +235,7 @@ func recordModels(rec *csvRecorder, models ...string) []error {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	var errs []error
 	for _, m := range models {
-		errs = append(errs, rec.record(now, info, 200, MetricsData{ModelName: m}, true))
+		errs = append(errs, rec.record(queryRecord{at: now, info: info, status: 200, data: MetricsData{ModelName: m}, complete: true}))
 	}
 	return errs
 }
@@ -320,6 +320,17 @@ func TestSetupCSVLog(t *testing.T) {
 	if _, err := setupCSVLog(t.TempDir()); err == nil {
 		t.Error("setupCSVLog(directory): want an error")
 	}
+}
+
+// Without --csv nothing is opened or announced.
+func TestSetupCSVLogWithoutPath(t *testing.T) {
+	logs := &syncBuffer{}
+	out, csvLog = logs, nil
+	closeCSV, err := setupCSVLog("")
+	if err != nil || csvLog != nil || logs.String() != "" {
+		t.Errorf("setupCSVLog(\"\"): err %v, csvLog %v, output %q; want nothing opened", err, csvLog, logs)
+	}
+	closeCSV()
 }
 
 // New CSV files are readable by their owner only; an existing file keeps

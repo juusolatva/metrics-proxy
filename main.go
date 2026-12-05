@@ -54,9 +54,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(out, "Loaded config from %s\n", opts.configPath)
-	debugf("build: %s", versionString())
-	debugf("config: proxy_port=%d upstream=%s api_endpoints=%q forward_unmatched=%t forward_management=%t allowed_hosts=%q history_points=%d",
-		cfg.ProxyPort, net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port)), cfg.APIEndpoints, cfg.forwardsUnmatched(), cfg.ForwardManagement, cfg.AllowedHosts, cfg.Metrics.HistoryPoints)
+	debugConfig()
 
 	target := upstreamURL()
 	proxy = newReverseProxy(target)
@@ -82,26 +80,27 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	defer func() { _ = ln.Close() }() // a second Close only reports net.ErrClosed
 	// Open the CSV file only once the port is bound, so a port in use
 	// doesn't leave a new file with only a header behind.
-	if opts.csvPath != "" {
-		closeCSV, err := setupCSVLog(opts.csvPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "Error opening CSV file: %v\n", err)
-			return 1
-		}
-		defer closeCSV()
+	closeCSV, err := setupCSVLog(opts.csvPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error opening CSV file: %v\n", err)
+		return 1
 	}
+	defer closeCSV()
 	fmt.Fprintf(out, "Proxy listening on port %d\n", cfg.ProxyPort)
-	if backend := detectBackend(stop, target); backend != "" {
-		fmt.Fprintf(out, "Forwarding to %s at %s\n", backend, target.Host)
-	} else {
-		fmt.Fprintf(out, "Forwarding to upstream at %s (server type not detected)\n", target.Host)
-	}
+	announceUpstream(stop, target)
 
 	if err := runProxy(stop, force, ln); err != nil {
 		fmt.Fprintf(stderr, "Error running proxy: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// debugConfig prints the build and the configuration in effect.
+func debugConfig() {
+	debugf("build: %s", versionString())
+	debugf("config: proxy_port=%d upstream=%s api_endpoints=%q forward_unmatched=%t forward_management=%t allowed_hosts=%q history_points=%d",
+		cfg.ProxyPort, net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port)), cfg.APIEndpoints, cfg.forwardsUnmatched(), cfg.ForwardManagement, cfg.AllowedHosts, cfg.Metrics.HistoryPoints)
 }
 
 // versionString describes this build: the module version that the go

@@ -150,7 +150,23 @@ func parseConfig(data []byte) (Config, error) {
 }
 
 // validate rejects settings the defaults don't replace and that can't work.
+// It returns the first problem found.
 func (c Config) validate() error {
+	for _, check := range []func() error{
+		c.checkPorts,
+		func() error { return checkServerHost(c.Server.Host) },
+		func() error { return checkEach(c.APIEndpoints, checkAPIEndpoint) },
+		func() error { return checkEach(c.AllowedHosts, checkAllowedHost) },
+		c.checkHistoryPoints,
+	} {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c Config) checkPorts() error {
 	for _, p := range []struct {
 		key  string
 		port int
@@ -159,21 +175,22 @@ func (c Config) validate() error {
 			return fmt.Errorf("%s: %d is not a port number (1-65535)", p.key, p.port)
 		}
 	}
-	if err := checkServerHost(c.Server.Host); err != nil {
-		return err
-	}
-	for _, e := range c.APIEndpoints {
-		if err := checkAPIEndpoint(e); err != nil {
-			return err
-		}
-	}
-	for _, h := range c.AllowedHosts {
-		if err := checkAllowedHost(h); err != nil {
-			return err
-		}
-	}
+	return nil
+}
+
+func (c Config) checkHistoryPoints() error {
 	if c.Metrics.HistoryPoints < 1 {
 		return fmt.Errorf("metrics.history_points: %d must be at least 1", c.Metrics.HistoryPoints)
+	}
+	return nil
+}
+
+// checkEach returns the first error of check for the entries of a list.
+func checkEach(entries []string, check func(string) error) error {
+	for _, e := range entries {
+		if err := check(e); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -202,29 +219,45 @@ func checkAPIEndpoint(e string) error {
 // strips the port, brackets and trailing dot from the Host header and
 // lowercases it, and allowsHost knows only "*" and a leading "*.".
 func checkAllowedHost(h string) error {
-	bad := func(why string) error { return fmt.Errorf("allowed_hosts: %q: %s", h, why) }
-	switch {
-	case h == "*":
+	if h == "*" {
 		return nil
-	case h == "":
-		return bad("empty entry")
-	case strings.Contains(h, "://"):
-		return bad("give the host name without a scheme")
-	case strings.Contains(strings.TrimPrefix(h, "*."), "*"), h == "*.":
-		return bad(`"*" works only alone or as "*.example"`)
-	case strings.HasSuffix(h, "."):
-		return bad("give the name without a trailing dot")
 	}
-	if _, _, err := net.SplitHostPort(h); err == nil {
-		return bad("give the name without a port; any port is accepted")
-	}
-	notInName := func(r rune) bool {
-		return strings.ContainsRune("/?#@[]", r) || unicode.IsSpace(r) || unicode.IsControl(r)
-	}
-	if strings.ContainsFunc(h, notInName) {
-		return bad("not a host name")
+	if why := allowedHostProblem(h); why != "" {
+		return fmt.Errorf("allowed_hosts: %q: %s", h, why)
 	}
 	return nil
+}
+
+// allowedHostProblem says why the allowed_hosts entry h (other than "*")
+// can't match, or returns "" if it can.
+func allowedHostProblem(h string) string {
+	switch {
+	case h == "":
+		return "empty entry"
+	case strings.Contains(h, "://"):
+		return "give the host name without a scheme"
+	case strings.Contains(strings.TrimPrefix(h, "*."), "*"), h == "*.":
+		return `"*" works only alone or as "*.example"`
+	case strings.HasSuffix(h, "."):
+		return "give the name without a trailing dot"
+	case hasPort(h):
+		return "give the name without a port; any port is accepted"
+	case strings.ContainsAny(h, "[]"), strings.ContainsFunc(h, notInHost):
+		return "not a host name"
+	}
+	return ""
+}
+
+// hasPort reports whether h is a host and port.
+func hasPort(h string) bool {
+	_, _, err := net.SplitHostPort(h)
+	return err == nil
+}
+
+// notInHost reports whether r can't occur in a host name or IP address:
+// URL delimiters, the user info separator, spaces and control characters.
+func notInHost(r rune) bool {
+	return strings.ContainsRune("/?#@", r) || unicode.IsSpace(r) || unicode.IsControl(r)
 }
 
 // checkServerHost checks that h is a bare host name or IP address, as
@@ -234,14 +267,11 @@ func checkServerHost(h string) error {
 	if strings.Contains(h, "://") {
 		return fmt.Errorf("server.host: %q: give the host name or IP address without a scheme (the upstream is always http)", h)
 	}
-	if _, _, err := net.SplitHostPort(h); err == nil {
+	if hasPort(h) {
 		return fmt.Errorf("server.host: %q: give the port in server.port, not in the host", h)
 	}
 	if strings.ContainsAny(h, "[]") {
 		return fmt.Errorf("server.host: %q: write IPv6 addresses without brackets", h)
-	}
-	notInHost := func(r rune) bool {
-		return strings.ContainsRune("/?#@", r) || unicode.IsSpace(r) || unicode.IsControl(r)
 	}
 	if strings.ContainsFunc(h, notInHost) {
 		return fmt.Errorf("server.host: %q is not a host name or IP address", h)
@@ -285,10 +315,21 @@ func upstreamURL() *url.URL {
 // allowed_hosts entry.
 func (c Config) allowsHost(host string) bool {
 	for _, entry := range c.AllowedHosts {
-		entry = strings.ToLower(entry)
-		if entry == "*" || entry == host || strings.HasPrefix(entry, "*.") && strings.HasSuffix(host, entry[1:]) {
+		if matchesHostEntry(strings.ToLower(entry), host) {
 			return true
 		}
+	}
+	return false
+}
+
+// matchesHostEntry reports whether host matches the lowercase allowed_hosts
+// entry: "*" matches any host, "*.example" any name ending in ".example".
+func matchesHostEntry(entry, host string) bool {
+	switch {
+	case entry == "*", entry == host:
+		return true
+	case strings.HasPrefix(entry, "*."):
+		return strings.HasSuffix(host, entry[1:])
 	}
 	return false
 }
