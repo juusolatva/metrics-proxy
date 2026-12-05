@@ -337,8 +337,7 @@ func TestDetectBackend(t *testing.T) {
 	}))
 	redirecting := startUpstream(t, http.RedirectHandler(elsewhere.String()+"/api/version", http.StatusFound))
 	cfg.Logging.Debug = true
-	logs := &syncBuffer{}
-	out = logs
+	logs := captureOut(t)
 	if got := detectBackend(t.Context(), redirecting); got != "" {
 		t.Errorf("redirecting upstream: detectBackend() = %q, want \"\"", got)
 	}
@@ -349,7 +348,7 @@ func TestDetectBackend(t *testing.T) {
 
 	// A JSON null body is reported like other non-objects.
 	nullBody := startUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "null") }))
-	cfg.Logging.Debug, out = true, logs
+	cfg.Logging.Debug = true
 	detectBackend(t.Context(), nullBody)
 	cfg.Logging.Debug = false
 	if want := "backend probe /api/version: body is not a JSON object: null"; !strings.Contains(logs.String(), want) {
@@ -374,8 +373,7 @@ func TestAnnounceUpstream(t *testing.T) {
 		ollama:  "Forwarding to Ollama at " + ollama.Host + "\n",
 		unknown: "Forwarding to upstream at " + unknown.Host + " (server type not detected)\n",
 	} {
-		logs := &syncBuffer{}
-		out = logs
+		logs := captureOut(t)
 		announceUpstream(t.Context(), target)
 		if got := logs.String(); got != want {
 			t.Errorf("announceUpstream() printed %q, want %q", got, want)

@@ -302,8 +302,8 @@ func TestCSVRefusesRowsUntilPartialRowDropped(t *testing.T) {
 
 // --csv opens the file as csvLog, announces it and returns its closer.
 func TestSetupCSVLog(t *testing.T) {
-	logs := &syncBuffer{}
-	out, csvLog = logs, nil
+	logs := captureOut(t)
+	csvLog = nil
 	t.Cleanup(func() { csvLog = nil })
 	path := filepath.Join(t.TempDir(), "stats.csv")
 	closeCSV, err := setupCSVLog(path)
@@ -324,13 +324,16 @@ func TestSetupCSVLog(t *testing.T) {
 
 // Without --csv nothing is opened or announced.
 func TestSetupCSVLogWithoutPath(t *testing.T) {
-	logs := &syncBuffer{}
-	out, csvLog = logs, nil
+	logs := captureOut(t)
+	csvLog = nil
 	closeCSV, err := setupCSVLog("")
-	if err != nil || csvLog != nil || logs.String() != "" {
-		t.Errorf("setupCSVLog(\"\"): err %v, csvLog %v, output %q; want nothing opened", err, csvLog, logs)
+	if err != nil {
+		t.Fatal(err)
 	}
 	closeCSV()
+	if csvLog != nil || logs.String() != "" {
+		t.Errorf("setupCSVLog(\"\"): csvLog %v, output %q; want nothing opened", csvLog, logs)
+	}
 }
 
 // New CSV files are readable by their owner only; an existing file keeps
