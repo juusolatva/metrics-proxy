@@ -78,10 +78,10 @@ go test -run '^$' -fuzz='^FuzzCaptureSplit$' -fuzztime=30s .   # one target per 
   `TestCaptureOversizedInChunks` covers `maxCaptureBytes`.
 - Keep the security checks (`hasPathTarget`, `allowedHost`, `hostName`,
   `hasDotDotSegment`, `cleanPath`, `isManagementEndpoint`, `offersUpgrade`,
-  `refuseManagement`, `escapeControls`, `csvText`, `startsFormula`) and the
-  captures and parsers at 100% coverage. Deliberately uncovered: `main()`,
-  the signal-receiving branch of `setupSignalHandling` and the
-  no-`requestInfo` branch in `meterResponse`.
+  `rejectRequest`, `refuseManagement`, `escapeControls`, `csvText`,
+  `startsFormula`) and the captures and parsers at 100% coverage.
+  Deliberately uncovered: `main()`, the signal-receiving branch of
+  `setupSignalHandling` and the no-`requestInfo` branch in `meterResponse`.
 - Under WSL2, a connection to a closed loopback port can hang instead of being
   refused, so `TestUpstreamUnavailable` and `TestLogEscapesControlCharacters`
   take ~30 s each. Tests waiting for a listener to close use
@@ -100,6 +100,11 @@ Remove an item once done.
    fast-failing transport so it doesn't wait ~30 s under WSL2. With that,
    replace `serve()`'s 10 ms polling of `inFlight` after `server.Close()`
    with a `sync.WaitGroup` (or done channel) raced against the 2 s limit.
+   Fix the CodeScene findings in that code at the same time rather than
+   before: split `serve()` (cc 9) into in-flight counting, the shutdown
+   announcement and the close after timeout (its 5 arguments can stay),
+   and simplify `TestGracefulShutdownWaitsForInFlightStream`,
+   `TestShutdownAbortsInFlightStream` and `TestRunServesUntilCanceled`.
 2. **Windows in CI**: a `windows-latest` job running `go test ./...` (no
    `-race`, no coverage upload), automating the path, CSV and
    refused-connection items of `TESTING.md`. Possibly `macos-latest` too.
@@ -118,9 +123,14 @@ Remove an item once done.
    - `completeDerived()` keeps a `usage.total_tokens` from an earlier event
      even if a later one changes the prompt/completion counts through
      `stats` or `eval_count` fields. No known upstream mixes them.
-5. Optional: `BenchmarkSSECapture` with `b.Loop()` over
+5. Optional: move metering out of `proxy.go` (`meterResponse`,
+   `meteredBody`, `recordQuery`, `queryRecord`) into `meter.go`, with the
+   stream-time and TTFT tests in `meter_test.go`. `proxy.go` would keep
+   routing and forwarding, and CodeScene's Low Cohesion finding for
+   `proxy_test.go` would go away. Update §1 and §5 with it.
+6. Optional: `BenchmarkSSECapture` with `b.Loop()` over
    `lm_v1_chat_stream.sse`, and a one-off mutation-testing run.
-6. To consider: a `proxy_host` setting (default all interfaces) to bind
+7. To consider: a `proxy_host` setting (default all interfaces) to bind
    only `127.0.0.1` when clients run on the same machine; and computing the
    normalized `os.Hostname()` (trailing dot stripped like `hostName()`) and
    the `api_endpoints`/`allowed_hosts` matchers once at startup instead of
@@ -184,11 +194,11 @@ shutdown like a second signal (tests use it).
    before the probe below, so Ctrl+C can cancel that, and returns a function
    that `run` defers to release the signals.
 4. `listen()` binds the port before the banner, so a port in use fails early.
-   Then `setupCSVLog()` opens the CSV (append, `0600`, header if empty), and
-   `detectBackend(stop, …)` probes `/api/version`, `/api/v1/models`,
-   `/v1/models` (2 s timeout, no redirects, checks for a known JSON key since
-   LM Studio answers unknown paths with `200`). The probe only affects the
-   banner.
+   Then `setupCSVLog()` opens the CSV (append, `0600`, header if empty; no
+   `--csv` opens nothing), and `announceUpstream()` → `detectBackend(stop, …)`
+   probes `/api/version`, `/api/v1/models`, `/v1/models` (2 s timeout, no
+   redirects, checks for a known JSON key since LM Studio answers unknown
+   paths with `200`). The probe only affects the banner.
 5. `runProxy()` → `serve()` with `newServer()`, which has only
    `ReadHeaderTimeout` and `IdleTimeout` (generations can take minutes),
    `MaxHeaderBytes` of 64 KiB (`maxHeaderBytes`, as for the upstream; more
@@ -197,7 +207,8 @@ shutdown like a second signal (tests use it).
 ### Request routing (`handleRequest`)
 
 Checks in order; refusals never contact the upstream and print a `[Proxy]`
-line:
+line. `rejectRequest()` holds checks 1–3, which apply in every
+configuration:
 
 1. `hasPathTarget()`: targets that aren't a path (`*`, `a:x:/api/delete`,
    `http://host` without path) → `400`. The later checks only see `URL.Path`,
@@ -283,7 +294,9 @@ line:
 
 ### Recording (`recordQuery`)
 
-- Responses without model, tokens or TPS are logged, not counted.
+- Responses without model, tokens or TPS are logged, not counted. A counted
+  query becomes a `queryRecord` (time, `requestInfo`, status, metrics,
+  complete), which the status line and the CSV row are made from.
 - `metrics` holds only what the status line needs: query count, total
   tokens, total duration (the average is computed from it) and the TPS of the
   last `history_points` queries. `updateGlobalMetrics()` updates it under

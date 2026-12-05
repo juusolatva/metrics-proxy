@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -42,8 +41,11 @@ type csvFile interface {
 }
 
 // setupCSVLog opens path as csvLog, as given by --csv, and announces it.
-// The returned function closes it.
+// The returned function closes it. An empty path (no --csv) opens nothing.
 func setupCSVLog(path string) (func(), error) {
+	if path == "" {
+		return func() { /* nothing was opened */ }, nil
+	}
 	rec, err := openCSVLog(path)
 	if err != nil {
 		return nil, err
@@ -164,13 +166,15 @@ func startsFormula(s string) bool {
 	return false
 }
 
-func (r *csvRecorder) record(now time.Time, info *requestInfo, status int, data MetricsData, complete bool) error {
+// record appends q as a row; rows after Close are dropped.
+func (r *csvRecorder) record(q queryRecord) error {
 	optInt := func(n int) string {
 		if n <= 0 {
 			return ""
 		}
 		return strconv.Itoa(n)
 	}
+	data := q.data
 	tps, ttft := "", ""
 	if data.TokensPerSecond > 0 {
 		tps = strconv.FormatFloat(data.TokensPerSecond, 'f', 2, 64)
@@ -179,10 +183,10 @@ func (r *csvRecorder) record(now time.Time, info *requestInfo, status int, data 
 		ttft = strconv.FormatFloat(data.TimeToFirstToken.Seconds(), 'f', 3, 64)
 	}
 	row := []string{
-		now.Format("2006-01-02T15:04:05.000Z07:00"), csvText(info.method), csvText(info.path), strconv.Itoa(status), csvText(data.ModelName),
+		q.at.Format("2006-01-02T15:04:05.000Z07:00"), csvText(q.info.method), csvText(q.info.path), strconv.Itoa(q.status), csvText(data.ModelName),
 		optInt(data.PromptTokens), optInt(data.CompletionTokens), optInt(data.TotalTokens),
 		tps, strconv.FormatBool(data.TPSEstimated), ttft,
-		strconv.FormatFloat(data.Duration.Seconds(), 'f', 3, 64), strconv.FormatBool(complete),
+		strconv.FormatFloat(data.Duration.Seconds(), 'f', 3, 64), strconv.FormatBool(q.complete),
 		strconv.FormatBool(data.TTFTMeasured),
 	}
 

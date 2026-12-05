@@ -337,8 +337,7 @@ func TestDetectBackend(t *testing.T) {
 	}))
 	redirecting := startUpstream(t, http.RedirectHandler(elsewhere.String()+"/api/version", http.StatusFound))
 	cfg.Logging.Debug = true
-	logs := &syncBuffer{}
-	out = logs
+	logs := captureOut(t)
 	if got := detectBackend(t.Context(), redirecting); got != "" {
 		t.Errorf("redirecting upstream: detectBackend() = %q, want \"\"", got)
 	}
@@ -349,7 +348,7 @@ func TestDetectBackend(t *testing.T) {
 
 	// A JSON null body is reported like other non-objects.
 	nullBody := startUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "null") }))
-	cfg.Logging.Debug, out = true, logs
+	cfg.Logging.Debug = true
 	detectBackend(t.Context(), nullBody)
 	cfg.Logging.Debug = false
 	if want := "backend probe /api/version: body is not a JSON object: null"; !strings.Contains(logs.String(), want) {
@@ -361,5 +360,23 @@ func TestDetectBackend(t *testing.T) {
 	closed.Close()
 	if got := detectBackend(t.Context(), u); got != "" {
 		t.Errorf("unreachable upstream: detectBackend() = %q, want \"\"", got)
+	}
+}
+
+// The banner names the detected server, or says that none was detected.
+func TestAnnounceUpstream(t *testing.T) {
+	ollama := startUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"version":"0.40.2"}`)
+	}))
+	unknown := startUpstream(t, http.NotFoundHandler())
+	for target, want := range map[*url.URL]string{
+		ollama:  "Forwarding to Ollama at " + ollama.Host + "\n",
+		unknown: "Forwarding to upstream at " + unknown.Host + " (server type not detected)\n",
+	} {
+		logs := captureOut(t)
+		announceUpstream(t.Context(), target)
+		if got := logs.String(); got != want {
+			t.Errorf("announceUpstream() printed %q, want %q", got, want)
+		}
 	}
 }

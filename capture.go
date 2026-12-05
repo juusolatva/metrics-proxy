@@ -247,13 +247,20 @@ func (c *sseCapture) skipEvent() {
 	c.data, c.skip = nil, true
 }
 
+// dispatch parses the event assembled so far and starts the next one.
 func (c *sseCapture) dispatch() {
-	if !c.skip && len(c.data) > 0 && !bytes.Equal(c.data, []byte("[DONE]")) {
+	if c.hasDocument() {
 		ok, output := c.metrics.mergeDocument(c.data)
 		c.d.count(ok)
 		c.output.note(output, c.d.documents)
 	}
 	c.data, c.skip = reuse(c.data), false
+}
+
+// hasDocument reports whether the assembled event carries data to parse:
+// not skipped as oversized, not empty and not OpenAI's "[DONE]" marker.
+func (c *sseCapture) hasDocument() bool {
+	return !c.skip && len(c.data) > 0 && !bytes.Equal(c.data, []byte("[DONE]"))
 }
 
 func (c *sseCapture) finish() MetricsData {

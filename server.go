@@ -21,6 +21,16 @@ import (
 // requests; below systemd's default 90 s stop timeout.
 const shutdownTimeout = 60 * time.Second
 
+// announceUpstream probes target (see detectBackend) and prints where
+// requests go. ctx ending cancels the probe.
+func announceUpstream(ctx context.Context, target *url.URL) {
+	if backend := detectBackend(ctx, target); backend != "" {
+		fmt.Fprintf(out, "Forwarding to %s at %s\n", backend, target.Host)
+	} else {
+		fmt.Fprintf(out, "Forwarding to upstream at %s (server type not detected)\n", target.Host)
+	}
+}
+
 // detectBackend identifies the upstream server type for the startup banner.
 // It checks response bodies rather than status codes, since LM Studio answers
 // unknown endpoints with 200 and an error body. It returns "" if the upstream
