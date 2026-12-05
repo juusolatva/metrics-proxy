@@ -406,10 +406,10 @@ func useCSVLog(t *testing.T) string {
 	return path
 }
 
-// allocatedDuring returns the bytes allocated while f ran.
+// allocatedDuring returns the bytes allocated while f ran. TotalAlloc only
+// grows, so a garbage collection in between doesn't change the result.
 func allocatedDuring(f func()) uint64 {
 	var before, after runtime.MemStats
-	runtime.GC()
 	runtime.ReadMemStats(&before)
 	f()
 	runtime.ReadMemStats(&after)

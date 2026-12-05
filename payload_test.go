@@ -213,7 +213,7 @@ func TestMergeKeepsCountWithImplausibleRate(t *testing.T) {
 	var d MetricsData
 	d.mergeJSON([]byte(`{"model":"m","eval_count":1000,"eval_duration":1}`))
 	if want := (MetricsData{ModelName: "m", CompletionTokens: 1000}); d != want {
-		t.Errorf("1000 tokens in 1ns: got %+v, want the tokens and no rate", d)
+		t.Errorf("1000 tokens in 1ns: got %+v, want the tokens and no rate: %+v", d, want)
 	}
 }
 
@@ -232,7 +232,7 @@ func TestCompleteDerivedLimits(t *testing.T) {
 	d := MetricsData{CompletionTokens: maxTokenCount, Duration: time.Millisecond}
 	basis := d.completeDerived(0)
 	if want := (MetricsData{CompletionTokens: maxTokenCount, TotalTokens: maxTokenCount, Duration: time.Millisecond}); d != want {
-		t.Errorf("derived TPS beyond the limit: got %+v, want only the total filled in", d)
+		t.Errorf("derived TPS beyond the limit: got %+v, want only the total filled in: %+v", d, want)
 	}
 	if basis != "" {
 		t.Errorf("basis %q for a rate that wasn't kept", basis)
