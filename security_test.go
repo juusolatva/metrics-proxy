@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -44,27 +45,41 @@ func TestHasDotDotSegment(t *testing.T) {
 // sent, so they are refused before the management check, in every
 // configuration ("/api/blobs/.." would otherwise be checked as "/api").
 func TestDotDotPathNotForwarded(t *testing.T) {
+	forEachRoutingConfig(t, checkDotDotRefused)
+}
+
+// routingProxy is a proxy in front of a startCountingUpstream upstream.
+type routingProxy struct {
+	srv  *httptest.Server
+	logs *syncBuffer
+	hits *atomic.Int32
+}
+
+// forEachRoutingConfig runs check against a proxy metering /api/* and /v1/*
+// in each configuration that changes the routing: the defaults,
+// forward_management on and forward_unmatched off.
+func forEachRoutingConfig(t *testing.T, check func(*testing.T, routingProxy)) {
 	for _, tc := range []struct {
-		name                       string
-		forwardManagement, forward bool
+		name                                string
+		forwardManagement, forwardUnmatched bool
 	}{
 		{"default", false, true},
 		{"forward_management", true, true},
 		{"forward_unmatched false", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkDotDotRefused(t, tc.forwardManagement, tc.forward)
+			target, hits := startCountingUpstream(t)
+			srv, logs := startProxy(t, target)
+			cfg.APIEndpoints = []string{"/api/*", "/v1/*"}
+			cfg.ForwardManagement = tc.forwardManagement
+			cfg.ForwardUnmatched = &tc.forwardUnmatched
+			check(t, routingProxy{srv: srv, logs: logs, hits: hits})
 		})
 	}
 }
 
-func checkDotDotRefused(t *testing.T, forwardManagement, forwardUnmatched bool) {
-	target, hits := startCountingUpstream(t)
-	srv, logs := startProxy(t, target)
-	cfg.APIEndpoints = []string{"/api/*", "/v1/*"}
-	cfg.ForwardManagement = forwardManagement
-	cfg.ForwardUnmatched = &forwardUnmatched
-
+func checkDotDotRefused(t *testing.T, rp routingProxy) {
+	srv, logs, hits := rp.srv, rp.logs, rp.hits
 	for _, p := range []string{
 		"/api/pull/..", "/api/pull/%2e%2e", "/api/pull/.%2E", "/api/pull%2F..", "/api/blobs/..",
 		"/api/delete/x/../..", "/api/../api/pull", "/v1/../api/push", "/api/x%5C..%5Cpull", "/v1/../secret",
@@ -118,27 +133,12 @@ func TestHasPathTarget(t *testing.T) {
 // which a Go upstream routes to /api/delete). They are refused in every
 // configuration.
 func TestNonPathTargetNotForwarded(t *testing.T) {
-	for _, tc := range []struct {
-		name                       string
-		forwardManagement, forward bool
-	}{
-		{"default", false, true},
-		{"forward_management", true, true},
-		{"forward_unmatched false", false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			checkNonPathTargetRefused(t, tc.forwardManagement, tc.forward)
-		})
-	}
+	forEachRoutingConfig(t, checkNonPathTargetRefused)
 }
 
-func checkNonPathTargetRefused(t *testing.T, forwardManagement, forwardUnmatched bool) {
-	target, hits := startCountingUpstream(t)
-	srv, logs := startProxy(t, target)
-	cfg.APIEndpoints = []string{"/api/*", "/v1/*"}
-	cfg.ForwardManagement = forwardManagement
-	cfg.ForwardUnmatched = &forwardUnmatched
-	addr := srv.Listener.Addr().String()
+func checkNonPathTargetRefused(t *testing.T, rp routingProxy) {
+	logs, hits := rp.logs, rp.hits
+	addr := rp.srv.Listener.Addr().String()
 
 	for _, rt := range []string{
 		"a:x:/api/delete", "a:x:/v1/chat/completions", "http:%2F%2Flocalhost/api/delete",
@@ -151,12 +151,21 @@ func checkNonPathTargetRefused(t *testing.T, forwardManagement, forwardUnmatched
 	if n := hits.Load(); n != 0 {
 		t.Errorf("%d request(s) with a non-path target reached the upstream", n)
 	}
-	if want := "[Proxy] Rejected DELETE a:x:/api/delete: request target is not a path\n"; !strings.Contains(logs.String(), want) {
-		t.Errorf("logs missing %q:\n%s", want, logs)
-	}
+	checkContains(t, logs.String(), "[Proxy] Rejected DELETE a:x:/api/delete: request target is not a path\n")
+	checkRejectionRedacted(t, rp)
 
-	// The rejection line is printed without debug, so it leaves out user
-	// info and query strings, which may carry passwords or keys.
+	// An absolute-form target with a path is checked and forwarded as usual.
+	if status := rawRequest(t, addr, "GET", "http://localhost/v1/models"); status != http.StatusOK {
+		t.Errorf("GET http://localhost/v1/models: status = %d, want the upstream's 200", status)
+	}
+}
+
+// checkRejectionRedacted checks that the rejection line, printed without
+// debug, leaves out user info and query strings, which may carry passwords
+// or keys.
+func checkRejectionRedacted(t *testing.T, rp routingProxy) {
+	t.Helper()
+	logs, addr := rp.logs, rp.srv.Listener.Addr().String()
 	for _, u := range []*url.URL{
 		{Scheme: "http", User: url.UserPassword("user", "secret-password"), Host: "localhost", RawQuery: "api_key=secret-key"},
 		{Scheme: "a", Opaque: "x:/api/delete", RawQuery: "api_key=secret-key"},
@@ -165,19 +174,9 @@ func checkNonPathTargetRefused(t *testing.T, forwardManagement, forwardUnmatched
 			t.Errorf("GET %s: status = %d, want 400", redactedTarget(u), status)
 		}
 	}
-	for _, want := range []string{"Rejected GET http://localhost: request", "Rejected GET a:x:/api/delete: request"} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("logs missing %q:\n%s", want, logs)
-		}
-	}
-	if got := logs.String(); strings.Contains(got, "secret") || strings.Contains(got, "user") {
-		t.Errorf("rejection lines contain user info or a query string:\n%s", got)
-	}
-
-	// An absolute-form target with a path is checked and forwarded as usual.
-	if status := rawRequest(t, addr, "GET", "http://localhost/v1/models"); status != http.StatusOK {
-		t.Errorf("GET http://localhost/v1/models: status = %d, want the upstream's 200", status)
-	}
+	got := logs.String()
+	checkContains(t, got, "Rejected GET http://localhost: request", "Rejected GET a:x:/api/delete: request")
+	checkLacks(t, got, "secret", "user")
 }
 
 func TestManagementEndpointNotForwarded(t *testing.T) {
@@ -235,12 +234,14 @@ func TestUpgradeNotForwarded(t *testing.T) {
 	if n := hits.Load(); n != 0 {
 		t.Errorf("%d upgrade request(s) reached the upstream", n)
 	}
-	if want := "[Proxy] Protocol upgrade not forwarded: GET /llm (forward_management: false)"; !strings.Contains(logs.String(), want) {
-		t.Errorf("logs missing %q:\n%s", want, logs)
-	}
+	checkContains(t, logs.String(), "[Proxy] Protocol upgrade not forwarded: GET /llm (forward_management: false)")
+}
 
-	// An h2c offer (Java's HttpClient sends one with ordinary requests) is
-	// dropped and the request forwarded as plain HTTP/1.1.
+// An h2c offer (Java's HttpClient sends one with ordinary requests) is
+// dropped and the request forwarded as plain HTTP/1.1.
+func TestH2COfferDropped(t *testing.T) {
+	target, _ := startCountingUpstream(t)
+	srv, _ := startProxy(t, target)
 	resp := sendRequest(t, http.MethodGet, srv.URL+"/v1/models",
 		"Connection", "Upgrade, HTTP2-Settings", "Upgrade", "h2c", "HTTP2-Settings", "AAMAAABkAARAAAAAAAIAAAAA")
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Upgrade-Seen") != "" {

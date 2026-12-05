@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -51,15 +50,7 @@ func TestProxyForwardsRequestAndResponse(t *testing.T) {
 	reqBody := `{"model":"qwen2.5-7b-instruct","messages":[{"role":"user","content":"Hello"}]}`
 
 	target := startUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" || r.URL.RawQuery != "a=1" {
-			t.Errorf("upstream got %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery)
-		}
-		if got := r.Header.Get("Authorization"); got != "Bearer token" {
-			t.Errorf("upstream Authorization = %q", got)
-		}
-		if got := readAll(t, r.Body); got != reqBody {
-			t.Errorf("upstream body = %q", got)
-		}
+		checkForwardedRequest(t, r, reqBody)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Upstream", "yes")
 		w.WriteHeader(http.StatusCreated)
@@ -86,16 +77,38 @@ func TestProxyForwardsRequestAndResponse(t *testing.T) {
 	}
 
 	waitForLog(t, logs, "Model: qwen2.5-7b-instruct | Tokens: 10 in / 20 out")
-	if got := totalTokens(); got != 30 {
-		t.Errorf("TotalTokens = %d, want 30", got)
+	checkRecorded(t, 1, 30)
+}
+
+// checkForwardedRequest checks that the upstream got the client's request
+// to /v1/chat/completions?a=1 unchanged.
+func checkForwardedRequest(t *testing.T, r *http.Request, body string) {
+	t.Helper()
+	if got := r.Method + " " + r.URL.RequestURI(); got != "POST /v1/chat/completions?a=1" {
+		t.Errorf("upstream got %s", got)
+	}
+	if got := r.Header.Get("Authorization"); got != "Bearer token" {
+		t.Errorf("upstream Authorization = %q", got)
+	}
+	if got := readAll(t, r.Body); got != body {
+		t.Errorf("upstream body = %q", got)
+	}
+}
+
+// checkRecorded checks the number of queries and tokens recorded, and that
+// the last query got a rate (derived, when the upstream reports none).
+func checkRecorded(t *testing.T, queries int, tokens int64) {
+	t.Helper()
+	if got := totalTokens(); got != tokens {
+		t.Errorf("TotalTokens = %d, want %d", got, tokens)
 	}
 	if tps := lastTPS(t); tps <= 0 {
-		t.Errorf("TokensPerSecond = %v, want derived rate > 0", tps)
+		t.Errorf("TokensPerSecond = %v, want a rate > 0", tps)
 	}
 	metrics.mu.Lock()
 	defer metrics.mu.Unlock()
-	if len(metrics.History) != 1 {
-		t.Errorf("len(History) = %d, want 1", len(metrics.History))
+	if metrics.QueryCount != queries || len(metrics.History) != queries {
+		t.Errorf("QueryCount = %d, len(History) = %d, want %d", metrics.QueryCount, len(metrics.History), queries)
 	}
 }
 
@@ -156,43 +169,37 @@ func TestProxyStreamsSSEWithoutBuffering(t *testing.T) {
 	gotRest := make(chan streamResult, 1)
 	go postAndReadInParts(srv.URL+"/v1/chat/completions", gotFirst, gotRest)
 
-	select {
-	case r := <-gotFirst:
-		if r.err != nil {
-			t.Fatal(r.err)
-		}
-		if r.body != first {
-			t.Fatalf("first event = %q, want %q", r.body, first)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("first SSE event not delivered before upstream finished; response is being buffered")
+	if got := receiveWithin(t, gotFirst, "first SSE event before the upstream finished; response is being buffered"); got != first {
+		t.Fatalf("first event = %q, want %q", got, first)
 	}
-
 	unblock()
-	select {
-	case r := <-gotRest:
-		if r.err != nil {
-			t.Fatal(r.err)
-		}
-		if r.body != rest {
-			t.Errorf("remaining stream = %q, want %q", r.body, rest)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("rest of the stream not delivered after the upstream finished")
+	if got := receiveWithin(t, gotRest, "rest of the stream after the upstream finished"); got != rest {
+		t.Errorf("remaining stream = %q, want %q", got, rest)
 	}
 
 	waitForLog(t, logs, "Model: m |")
-	if got := totalTokens(); got != 7 {
-		t.Errorf("TotalTokens = %d, want 7", got)
-	}
-	if tps := lastTPS(t); tps <= 0 {
-		t.Errorf("TokensPerSecond = %v, want derived rate > 0", tps)
-	}
+	checkRecorded(t, 1, 7)
 }
 
 type streamResult struct {
 	body string
 	err  error
+}
+
+// receiveWithin returns the body of the next result on ch, failing the test
+// if it is an error or takes over 2 s (described by what).
+func receiveWithin(t *testing.T, ch <-chan streamResult, what string) string {
+	t.Helper()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		return r.body
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		return ""
+	}
 }
 
 // postAndReadInParts posts a streamed chat request to url and sends its first
@@ -346,26 +353,24 @@ func TestNonAPIPathForwardedUnmetered(t *testing.T) {
 	}))
 	srv, logs := startProxy(t, target)
 
-	for path, wantStatus := range map[string]int{"/api/tags": http.StatusOK, "/models": http.StatusNotFound} {
-		resp, err := http.Get(srv.URL + path)
+	for _, tt := range []struct {
+		path, body string
+		status     int
+	}{
+		{"/api/tags", "qwen3:4b", http.StatusOK},
+		{"/models", "404 page not found", http.StatusNotFound},
+	} {
+		resp, err := http.Get(srv.URL + tt.path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body := readAll(t, resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != wantStatus {
-			t.Errorf("%s: status = %d, want the upstream's %d", path, resp.StatusCode, wantStatus)
-		}
-		if path == "/api/tags" && !strings.Contains(string(body), "qwen3:4b") {
-			t.Errorf("%s: body = %q, want the upstream's", path, body)
-		}
-		if want := fmt.Sprintf("[Proxy] GET %s %d (", path, wantStatus); !strings.Contains(logs.String(), want) {
-			t.Errorf("logs missing %q:\n%s", want, logs.String())
+		if resp.StatusCode != tt.status || !strings.Contains(body, tt.body) {
+			t.Errorf("%s: status %d, body %q; want the upstream's %d and %q", tt.path, resp.StatusCode, body, tt.status, tt.body)
 		}
 	}
-	if !strings.Contains(logs.String(), "not metered)") {
-		t.Errorf("logs don't mark the requests as not metered:\n%s", logs.String())
-	}
+	checkContains(t, logs.String(), "[Proxy] GET /api/tags 200 (", "[Proxy] GET /models 404 (", "not metered)")
 	metrics.mu.Lock()
 	defer metrics.mu.Unlock()
 	if metrics.QueryCount != 0 {
@@ -403,9 +408,12 @@ func TestUpstreamTransport(t *testing.T) {
 		t.Error("reverse proxy doesn't use upstreamTransport")
 	}
 	tr := upstreamTransport
-	if tr.Proxy != nil || tr.MaxIdleConnsPerHost != 16 || tr.MaxResponseHeaderBytes != maxHeaderBytes {
-		t.Errorf("upstreamTransport: Proxy set %t, MaxIdleConnsPerHost %d, MaxResponseHeaderBytes %d",
-			tr.Proxy != nil, tr.MaxIdleConnsPerHost, tr.MaxResponseHeaderBytes)
+	if tr.Proxy != nil {
+		t.Error("upstreamTransport uses HTTP_PROXY")
+	}
+	if tr.MaxIdleConnsPerHost != 16 || tr.MaxResponseHeaderBytes != maxHeaderBytes {
+		t.Errorf("upstreamTransport: MaxIdleConnsPerHost %d, MaxResponseHeaderBytes %d; want 16 and %d",
+			tr.MaxIdleConnsPerHost, tr.MaxResponseHeaderBytes, maxHeaderBytes)
 	}
 	if tr == http.DefaultTransport {
 		t.Error("upstreamTransport is http.DefaultTransport")
@@ -569,57 +577,60 @@ func checkStreamTimeBasis(t *testing.T, chunks []string, basis string) {
 // and only pauses after it count.
 func TestStreamTimeFromFirstOutput(t *testing.T) {
 	const preamble = "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"
-	const load = 500 * time.Millisecond
 	const done = "data: {\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":10}}\n\ndata: [DONE]\n\n"
-	for _, tt := range []struct {
-		name   string
-		chunks []string // the first is followed by the load pause, the others by short pauses
-		basis  string
-		minTPS float64 // the rate over the load pause alone: 10 tokens / 0.5 s
-	}{
-		{"paused after the output", []string{preamble, streamFirst, streamFirst, done}, "stream time", 10 / load.Seconds()},
+	for _, tt := range []streamTimeCase{
+		{"paused after the output", []string{preamble, streamFirst, streamFirst, done}, "stream time", 10 / modelLoad.Seconds()},
 		// The two pauses are both before the output. They used to count, so
 		// the stream was timed from its first byte, load included.
 		{"output arrives at once", []string{preamble, preamble, streamFirst + streamFirst + done}, "request duration", 0},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			checkStreamTimeFromOutput(t, tt.chunks, load, tt.basis, tt.minTPS)
-		})
+		t.Run(tt.name, func(t *testing.T) { checkStreamTimeFromOutput(t, tt) })
 	}
 }
 
-func checkStreamTimeFromOutput(t *testing.T, chunks []string, load time.Duration, basis string, minTPS float64) {
-	target := startUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// modelLoad is the pause after the first chunk in TestStreamTimeFromFirstOutput.
+const modelLoad = 500 * time.Millisecond
+
+type streamTimeCase struct {
+	name   string
+	chunks []string // the first is followed by modelLoad, the others by short pauses
+	basis  string
+	minTPS float64 // the rate over the load pause alone: 10 tokens / 0.5 s
+}
+
+func checkStreamTimeFromOutput(t *testing.T, tt streamTimeCase) {
+	srv, logs := startProxy(t, pausingUpstream(t, tt.chunks, modelLoad))
+	cfg.Logging.Debug = true
+	postAndDrain(t, srv.URL+"/v1/chat/completions")
+	waitForLog(t, logs, "| Total tokens: ")
+
+	got := logs.String()
+	checkContains(t, got, "estimated as completion tokens / "+tt.basis)
+	if tt.basis == "stream time" {
+		checkContains(t, got, "from the first output")
+	}
+	// At most about 250 (10 tokens over 2 pauses of 20 ms); up to 500 allows
+	// for the first output being noted late (see checkStreamTimeBasis).
+	if tps := lastTPS(t); tps <= tt.minTPS || tps > 10/(20*time.Millisecond).Seconds() {
+		t.Errorf("TokensPerSecond = %v, want above %v (the load excluded) and at most 500", tps, tt.minTPS)
+	}
+}
+
+// pausingUpstream streams chunks as SSE, pausing for load after the first
+// and for 20 streamGaps after each later one.
+func pausingUpstream(t *testing.T, chunks []string, load time.Duration) *url.URL {
+	return startUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for i, c := range chunks {
-			switch i {
-			case 0:
-			case 1:
+			if i == 1 {
 				time.Sleep(load)
-			default:
+			} else if i > 1 {
 				time.Sleep(20 * streamGap)
 			}
 			io.WriteString(w, c)
 			w.(http.Flusher).Flush()
 		}
 	}))
-	srv, logs := startProxy(t, target)
-	cfg.Logging.Debug = true
-	postAndDrain(t, srv.URL+"/v1/chat/completions")
-	waitForLog(t, logs, "| Total tokens: ")
-
-	got := logs.String()
-	if !strings.Contains(got, "estimated as completion tokens / "+basis) {
-		t.Errorf("want TPS estimated from the %s:\n%s", basis, got)
-	}
-	if basis == "stream time" && !strings.Contains(got, "from the first output") {
-		t.Errorf("want the stream time measured from the first output:\n%s", got)
-	}
-	// At most about 250 (10 tokens over 2 pauses of 20 ms); up to 500 allows
-	// for the first output being noted late (see checkStreamTimeBasis).
-	if tps := lastTPS(t); tps <= minTPS || tps > 10/(20*time.Millisecond).Seconds() {
-		t.Errorf("TokensPerSecond = %v, want above %v (the load excluded) and at most 500", tps, minTPS)
-	}
 }
 
 // TestMeasuredTTFTIncludesModelLoad sends LM Studio's native stream with a
@@ -639,22 +650,18 @@ func TestMeasuredTTFTIncludesModelLoad(t *testing.T) {
 	}))
 	srv, logs := startProxy(t, target)
 	cfg.Logging.Debug = true
-	path := filepath.Join(t.TempDir(), "stats.csv")
-	rec, err := openCSVLog(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	csvLog = rec
-	t.Cleanup(func() { rec.Close() })
+	path := useCSVLog(t)
 
 	postAndDrain(t, srv.URL+"/api/v1/chat")
 	waitForLog(t, logs, "| Total tokens: ")
+	checkMeasuredTTFTLogged(t, logs.String(), load)
 	// The status line is printed before the CSV row is written.
-	rows := waitForCSVRows(t, path, 2)
-	checkMeasuredTTFT(t, logs.String(), rows, load)
+	checkMeasuredTTFTRow(t, waitForCSVRows(t, path, 2), load)
 }
 
-func checkMeasuredTTFT(t *testing.T, logs string, rows [][]string, load time.Duration) {
+// checkMeasuredTTFTLogged checks that the status line has the reported TPS
+// and a TTFT of at least load, and debug the document with the first output.
+func checkMeasuredTTFTLogged(t *testing.T, logs string, load time.Duration) {
 	t.Helper()
 	m := regexp.MustCompile(`TPS: 84\.25 \| TTFT: (\d+\.\d+)s`).FindStringSubmatch(logs)
 	if m == nil {
@@ -663,15 +670,22 @@ func checkMeasuredTTFT(t *testing.T, logs string, rows [][]string, load time.Dur
 	if ttft, _ := strconv.ParseFloat(m[1], 64); ttft < load.Seconds() || ttft > 2 {
 		t.Errorf("TTFT %ss, want the measured time (at least %v)", m[1], load)
 	}
-	if !strings.Contains(logs, "first output in document 7") {
-		t.Errorf("debug output lacks the first output document:\n%s", logs)
-	}
+	checkContains(t, logs, "first output in document 7")
+}
+
+// checkMeasuredTTFTRow checks that the CSV row has a TTFT of at least load,
+// marked as measured.
+func checkMeasuredTTFTRow(t *testing.T, rows [][]string, load time.Duration) {
+	t.Helper()
 	if len(rows) != 2 || len(rows[1]) != len(csvHeader) {
 		t.Fatalf("CSV rows %q, want header and one row", rows)
 	}
 	row := rows[1]
-	if ttft, _ := strconv.ParseFloat(row[10], 64); ttft < load.Seconds() || row[13] != "true" {
-		t.Errorf("CSV ttft_seconds %q, ttft_measured %q; want at least %v and true", row[10], row[13], load)
+	if ttft, _ := strconv.ParseFloat(row[10], 64); ttft < load.Seconds() {
+		t.Errorf("CSV ttft_seconds %q, want at least %v", row[10], load)
+	}
+	if row[13] != "true" {
+		t.Errorf("CSV ttft_measured %q, want true", row[13])
 	}
 }
 

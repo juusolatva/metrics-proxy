@@ -2,7 +2,6 @@ package main
 
 import (
 	"math"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +25,7 @@ func checkWrapperDepthLimit(t *testing.T, contentType string) {
 		if depth > 8 {
 			want = "outer"
 		}
-		if got.ModelName != want || diag.documents != 1 || diag.invalid != 0 {
+		if got.ModelName != want || diag.counts() != (diagCounts{documents: 1}) {
 			t.Errorf("depth %d: got %+v, diag %+v; want model %q and one valid document", depth, got, diag, want)
 		}
 	}
@@ -40,51 +39,64 @@ func TestCaptureWrapperBudgetSharedBySiblings(t *testing.T) {
 	payload := `{"model":"outer","result":` + first + `,"response":{"model":"second","pad":"` + pad + `"}}`
 	for _, contentType := range []string{"application/json", "text/event-stream", "application/x-ndjson"} {
 		got, diag := parseInChunks(t, contentType, metricsBody(contentType, payload), 32<<10)
-		if got.ModelName != "first" || diag.documents != 1 || diag.oversized != 0 {
-			t.Errorf("%s: got %+v, diag %+v; want first and no capture overflow", contentType, got, diag)
+		if got.ModelName != "first" || diag.counts() != (diagCounts{documents: 1}) {
+			t.Errorf("%s: got %+v, diag %+v; want first and one valid document, not oversized", contentType, got, diag)
 		}
 	}
 }
 
+// The budget covers the root and each wrapper decoded: a byte short of the
+// root fails the document, and each wrapper needs its own length on top.
 func TestWrapperParseBudgetBoundary(t *testing.T) {
-	raw := []byte(`{"model":"outer","result":{"model":"first"},"response":{"model":"second"}}`)
-	for _, extra := range []int{-1, 0, len(`{"model":"first"}`), len(`{"model":"first"}`) + len(`{"model":"second"}`)} {
-		remaining := len(raw) + extra
+	const first, second = `{"model":"first"}`, `{"model":"second"}`
+	raw := []byte(`{"model":"outer","result":` + first + `,"response":` + second + `}`)
+	for _, tt := range []struct {
+		extra int
+		valid bool
+		want  string
+	}{
+		{-1, false, ""},
+		{0, true, "outer"},
+		{len(first), true, "first"},
+		{len(first) + len(second), true, "second"},
+	} {
+		remaining := len(raw) + tt.extra
 		var got MetricsData
 		ok := got.mergeJSONBounded(raw, 0, &remaining)
-		want := map[int]string{-1: "", 0: "outer", len(`{"model":"first"}`): "first"}[extra]
-		if extra == len(`{"model":"first"}`)+len(`{"model":"second"}`) {
-			want = "second"
+		if ok != tt.valid || got.ModelName != tt.want {
+			t.Errorf("extra %d: model %q, valid %t; want %q, valid %t", tt.extra, got.ModelName, ok, tt.want, tt.valid)
 		}
-		if ok != (extra >= 0) || got.ModelName != want || remaining < 0 {
-			t.Errorf("extra %d: model %q, valid %t, remaining %d; want %q", extra, got.ModelName, ok, remaining, want)
+		if remaining < 0 {
+			t.Errorf("extra %d: remaining budget %d, want it never negative", tt.extra, remaining)
 		}
 	}
 }
 
 func TestCompleteDerived(t *testing.T) {
+	type derived struct {
+		total int
+		tps   float64
+		est   bool
+	}
 	tests := []struct {
 		name       string
 		in         MetricsData
 		streamTime time.Duration
-		wantTotal  int
-		wantTPS    float64
-		wantEst    bool
+		want       derived
 	}{
-		{"reported rate kept", MetricsData{CompletionTokens: 10, TokensPerSecond: 7, Duration: time.Second}, 0, 10, 7, false},
-		{"ttft excluded", MetricsData{PromptTokens: 5, CompletionTokens: 10, TimeToFirstToken: time.Second, Duration: 3 * time.Second}, 0, 15, 5, true},
-		{"stream time used", MetricsData{CompletionTokens: 10, Duration: 3 * time.Second}, 2 * time.Second, 10, 5, true},
-		{"whole duration fallback", MetricsData{CompletionTokens: 10, Duration: 2 * time.Second}, 0, 10, 5, true},
-		{"no completion tokens", MetricsData{PromptTokens: 4, Duration: time.Second}, 0, 4, 0, false},
+		{"reported rate kept", MetricsData{CompletionTokens: 10, TokensPerSecond: 7, Duration: time.Second}, 0, derived{10, 7, false}},
+		{"ttft excluded", MetricsData{PromptTokens: 5, CompletionTokens: 10, TimeToFirstToken: time.Second, Duration: 3 * time.Second}, 0, derived{15, 5, true}},
+		{"stream time used", MetricsData{CompletionTokens: 10, Duration: 3 * time.Second}, 2 * time.Second, derived{10, 5, true}},
+		{"whole duration fallback", MetricsData{CompletionTokens: 10, Duration: 2 * time.Second}, 0, derived{10, 5, true}},
+		{"no completion tokens", MetricsData{PromptTokens: 4, Duration: time.Second}, 0, derived{4, 0, false}},
 	}
 	for _, tt := range tests {
 		d := tt.in
 		basis := d.completeDerived(tt.streamTime)
-		if d.TotalTokens != tt.wantTotal || d.TokensPerSecond != tt.wantTPS || d.TPSEstimated != tt.wantEst {
-			t.Errorf("%s: total %d, tps %v, est %v; want %d, %v, %v",
-				tt.name, d.TotalTokens, d.TokensPerSecond, d.TPSEstimated, tt.wantTotal, tt.wantTPS, tt.wantEst)
+		if got := (derived{d.TotalTokens, d.TokensPerSecond, d.TPSEstimated}); got != tt.want {
+			t.Errorf("%s: got %+v, want %+v", tt.name, got, tt.want)
 		}
-		if (basis != "") != tt.wantEst {
+		if (basis != "") != tt.want.est {
 			t.Errorf("%s: basis %q, want one exactly when the rate is estimated", tt.name, basis)
 		}
 	}
@@ -150,17 +162,29 @@ func TestRepeatedChoicesBounded(t *testing.T) {
 	const member = `"choices":[{}],`
 	n := (maxCaptureBytes - 64) / len(member)
 	doc := []byte(`{"model":"m",` + strings.Repeat(member, n) + `"choices":[{"text":"Hi"}]}`)
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	var d MetricsData
-	ok, output := d.mergeDocument(doc)
-	runtime.ReadMemStats(&after)
-	if !ok || output || d.ModelName != "m" {
-		t.Fatalf("valid %t, output %t, model %q; want the model, and no output (only the first choices member counts)", ok, output, d.ModelName)
+	// No output: only the first choices member counts. Each repeat's decoder
+	// allocated at least 512 bytes: about 590 MiB here.
+	checkModelOnlyWithinSize(t, doc)
+}
+
+// checkModelOnlyWithinSize checks that doc parses as a valid document with
+// model "m" and no output, allocating no more than the document's size.
+func checkModelOnlyWithinSize(t *testing.T, doc []byte) {
+	t.Helper()
+	type result struct {
+		valid, output bool
+		model         string
 	}
-	// Each repeat's decoder allocated at least 512 bytes: about 590 MiB here.
-	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > uint64(len(doc)) {
+	var got result
+	alloc := allocatedDuring(func() {
+		var d MetricsData
+		got.valid, got.output = d.mergeDocument(doc)
+		got.model = d.ModelName
+	})
+	if want := (result{valid: true, model: "m"}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	if alloc > uint64(len(doc)) {
 		t.Errorf("allocated %d MiB for a %d MiB document", alloc>>20, len(doc)>>20)
 	}
 }
@@ -182,29 +206,38 @@ func TestMergeIgnoresImplausibleNumbers(t *testing.T) {
 		}
 	}
 
-	// A plausible token count with an impossible rate: the count is kept.
+}
+
+// A plausible token count with an impossible rate: the count is kept.
+func TestMergeKeepsCountWithImplausibleRate(t *testing.T) {
 	var d MetricsData
 	d.mergeJSON([]byte(`{"model":"m","eval_count":1000,"eval_duration":1}`))
-	if d.CompletionTokens != 1000 || d.TokensPerSecond != 0 {
-		t.Errorf("1000 tokens in 1ns: got %+v, want the tokens and no rate", d)
+	if want := (MetricsData{ModelName: "m", CompletionTokens: 1000}); d != want {
+		t.Errorf("1000 tokens in 1ns: got %+v, want the tokens and no rate: %+v", d, want)
 	}
+}
 
-	d = MetricsData{}
+func TestMergeKeepsNumbersAtLimits(t *testing.T) {
+	var d MetricsData
 	d.mergeJSON([]byte(`{"usage":{"prompt_tokens":536870912},"stats":{"tokens_per_second":1000000,"time_to_first_token":86400}}`))
-	if d.PromptTokens != maxTokenCount || d.TokensPerSecond != maxTokensPerSecond || d.TimeToFirstToken != 24*time.Hour {
-		t.Errorf("values at the limits: got %+v, want them kept", d)
+	want := MetricsData{PromptTokens: maxTokenCount, TokensPerSecond: maxTokensPerSecond, TimeToFirstToken: 24 * time.Hour}
+	if d != want {
+		t.Errorf("values at the limits: got %+v, want %+v", d, want)
+	}
+}
+
+// A derived rate beyond the limit isn't estimated either, and prompt plus
+// completion tokens at the limit fit in a 32-bit int.
+func TestCompleteDerivedLimits(t *testing.T) {
+	d := MetricsData{CompletionTokens: maxTokenCount, Duration: time.Millisecond}
+	basis := d.completeDerived(0)
+	if want := (MetricsData{CompletionTokens: maxTokenCount, TotalTokens: maxTokenCount, Duration: time.Millisecond}); d != want {
+		t.Errorf("derived TPS beyond the limit: got %+v, want only the total filled in: %+v", d, want)
+	}
+	if basis != "" {
+		t.Errorf("basis %q for a rate that wasn't kept", basis)
 	}
 
-	// A derived rate beyond the limit isn't estimated either.
-	d = MetricsData{CompletionTokens: maxTokenCount, Duration: time.Millisecond}
-	if basis := d.completeDerived(0); basis != "" || d.TokensPerSecond != 0 || d.TPSEstimated {
-		t.Errorf("derived TPS of %g tok/s kept (basis %q)", d.TokensPerSecond, basis)
-	}
-	if d.TotalTokens != maxTokenCount {
-		t.Errorf("TotalTokens = %d, want the completion tokens", d.TotalTokens)
-	}
-
-	// Prompt plus completion tokens at the limit fit in a 32-bit int.
 	d = MetricsData{PromptTokens: maxTokenCount, CompletionTokens: maxTokenCount}
 	d.completeDerived(0)
 	if d.TotalTokens != 2*maxTokenCount || int64(d.TotalTokens) > math.MaxInt32 {
@@ -221,17 +254,7 @@ func TestOutputChoicesBounded(t *testing.T) {
 	if len(doc) > maxCaptureBytes {
 		t.Fatalf("document of %d bytes exceeds maxCaptureBytes", len(doc))
 	}
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	var d MetricsData
-	ok, output := d.mergeDocument(doc)
-	runtime.ReadMemStats(&after)
-	if !ok || output || d.ModelName != "m" {
-		t.Fatalf("valid %t, output %t, model %q; want the model and no output past maxOutputChoices", ok, output, d.ModelName)
-	}
-	// A []struct{*outputFields; string} of n elements alone would be 96 MiB.
-	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > uint64(len(doc)) {
-		t.Errorf("allocated %d MiB for a %d MiB document", alloc>>20, len(doc)>>20)
-	}
+	// No output past maxOutputChoices. A []struct{*outputFields; string} of
+	// n elements alone would be 96 MiB.
+	checkModelOnlyWithinSize(t, doc)
 }

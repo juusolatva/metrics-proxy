@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
-	"math"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
@@ -86,6 +85,15 @@ func FuzzCaptureSplit(f *testing.F) {
 // sums must fit a 32-bit int, and implausible values count as unreported.
 func checkMetricsBounds(t *testing.T, d MetricsData) {
 	t.Helper()
+	checkParsedBounds(t, d)
+	d.Duration = time.Second
+	d.completeDerived(0)
+	checkDerivedBounds(t, d)
+}
+
+// checkParsedBounds checks the metrics as a capture returns them.
+func checkParsedBounds(t *testing.T, d MetricsData) {
+	t.Helper()
 	for name, n := range map[string]int{"prompt": d.PromptTokens, "completion": d.CompletionTokens, "total": d.TotalTokens} {
 		if n < 0 || n > maxTokenCount {
 			t.Errorf("%s tokens = %d, want 0..%d", name, n, maxTokenCount)
@@ -94,15 +102,19 @@ func checkMetricsBounds(t *testing.T, d MetricsData) {
 	if d.TimeToFirstToken < 0 || d.TimeToFirstToken > maxTTFTSeconds*time.Second {
 		t.Errorf("time to first token = %v, want 0..%ds", d.TimeToFirstToken, maxTTFTSeconds)
 	}
-	if d.Duration != 0 || d.TPSEstimated || d.TTFTMeasured {
-		t.Errorf("capture set fields only the proxy sets: %+v", d)
+	if proxyOnly := (MetricsData{Duration: d.Duration, TPSEstimated: d.TPSEstimated, TTFTMeasured: d.TTFTMeasured}); proxyOnly != (MetricsData{}) {
+		t.Errorf("capture set fields only the proxy sets: %+v", proxyOnly)
 	}
-	d.Duration = time.Second
-	d.completeDerived(0)
+}
+
+// checkDerivedBounds checks the metrics once completeDerived has filled in
+// totals and rates. 2*maxTokenCount fits a 32-bit int.
+func checkDerivedBounds(t *testing.T, d MetricsData) {
+	t.Helper()
 	if d.TokensPerSecond < 0 || d.TokensPerSecond > maxTokensPerSecond {
 		t.Errorf("tokens/s = %v, want 0..%v", d.TokensPerSecond, maxTokensPerSecond)
 	}
-	if d.TotalTokens < 0 || int64(d.TotalTokens) > 2*maxTokenCount || int64(d.TotalTokens) > math.MaxInt32 {
+	if d.TotalTokens < 0 || int64(d.TotalTokens) > 2*maxTokenCount {
 		t.Errorf("derived total tokens = %d, want 0..%d", d.TotalTokens, 2*maxTokenCount)
 	}
 }
@@ -193,30 +205,43 @@ func FuzzCSVText(f *testing.F) {
 		if !onlyGuardsAdded(s, cell) {
 			t.Fatalf("csvText(%q) = %q, want the value with apostrophes added only at the start and after \";\"", s, cell)
 		}
-		// Excel splits cells at ";" in some locales, so each part counts.
-		for part := range strings.SplitSeq(cell, ";") {
-			trimmed := strings.TrimLeftFunc(part, func(r rune) bool {
-				return r == '"' || unicode.IsSpace(r) || unicode.IsControl(r) || unicode.In(r, unicode.Cf)
-			})
-			if strings.ContainsRune("=+-@＝＋－＠", firstRune(trimmed)) {
-				t.Fatalf("csvText(%q) = %q, part %q starts with a formula prefix", s, cell, part)
-			}
-		}
-
-		var buf bytes.Buffer
-		w := csv.NewWriter(&buf)
-		_ = w.Write([]string{cell, "next"}) // a bytes.Buffer write can't fail
-		w.Flush()
-		rec, err := csv.NewReader(&buf).Read()
-		if err != nil {
-			t.Fatalf("csvText(%q) = %q: reading the CSV row back: %v", s, cell, err)
-		}
-		// encoding/csv reads "\r\n" inside a quoted field as "\n".
-		want := strings.ReplaceAll(cell, "\r\n", "\n")
-		if len(rec) != 2 || rec[0] != want {
-			t.Fatalf("csvText(%q) = %q, reads back from CSV as %q", s, cell, rec)
-		}
+		checkNoFormulaPart(t, s, cell)
+		checkCSVRoundTrip(t, s, cell)
 	})
+}
+
+// checkNoFormulaPart checks that no part of cell starts with a formula
+// prefix past the characters spreadsheets skip. Excel splits cells at ";" in
+// some locales, so each part counts.
+func checkNoFormulaPart(t *testing.T, s, cell string) {
+	t.Helper()
+	for part := range strings.SplitSeq(cell, ";") {
+		trimmed := strings.TrimLeftFunc(part, func(r rune) bool {
+			return r == '"' || unicode.IsSpace(r) || unicode.IsControl(r) || unicode.In(r, unicode.Cf)
+		})
+		if strings.ContainsRune("=+-@＝＋－＠", firstRune(trimmed)) {
+			t.Fatalf("csvText(%q) = %q, part %q starts with a formula prefix", s, cell, part)
+		}
+	}
+}
+
+// checkCSVRoundTrip checks that cell, the protected s, survives a CSV write
+// and read unchanged.
+func checkCSVRoundTrip(t *testing.T, s, cell string) {
+	t.Helper()
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+	_ = w.Write([]string{cell, "next"}) // a bytes.Buffer write can't fail
+	w.Flush()
+	rec, err := csv.NewReader(&buf).Read()
+	if err != nil {
+		t.Fatalf("csvText(%q) = %q: reading the CSV row back: %v", s, cell, err)
+	}
+	// encoding/csv reads "\r\n" inside a quoted field as "\n".
+	want := strings.ReplaceAll(cell, "\r\n", "\n")
+	if len(rec) != 2 || rec[0] != want {
+		t.Fatalf("csvText(%q) = %q, reads back from CSV as %q", s, cell, rec)
+	}
 }
 
 // onlyGuardsAdded reports whether cell is s with apostrophes inserted at

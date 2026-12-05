@@ -8,22 +8,35 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
 
 func TestParseConfigDefaults(t *testing.T) {
+	defaults := Config{
+		ProxyPort:    11436,
+		Server:       ServerConfig{Host: "localhost", Port: 1234},
+		APIEndpoints: []string{"/api/v1/*", "/v1/*"},
+		Metrics:      MetricsConfig{HistoryPoints: 10},
+	}
 	for _, data := range []string{"", "# only a comment\n", "proxy_port: 0\napi_endpoints: []\n"} {
 		c, err := parseConfig([]byte(data))
 		if err != nil {
 			t.Fatalf("%q: %v", data, err)
 		}
-		if c.ProxyPort != 11436 || !c.forwardsUnmatched() || c.Server.Host != "localhost" || c.Server.Port != 1234 || c.Metrics.HistoryPoints != 10 ||
-			fmt.Sprint(c.APIEndpoints) != "[/api/v1/* /v1/*]" {
-			t.Errorf("%q: defaults not applied: %+v", data, c)
+		if !reflect.DeepEqual(c, defaults) {
+			t.Errorf("%q: got %+v, want the defaults %+v", data, c, defaults)
+		}
+		if !c.forwardsUnmatched() {
+			t.Errorf("%q: forward_unmatched unset, want it on", data)
 		}
 	}
+}
 
+// Configured lists replace the defaults rather than add to them, and a set
+// forward_unmatched is kept.
+func TestParseConfigOverridesDefaults(t *testing.T) {
 	c, err := parseConfig([]byte("api_endpoints: [\"/api/*\"]\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -167,46 +180,49 @@ func TestParseConfigYAMLRules(t *testing.T) {
 }
 
 func TestParseFlags(t *testing.T) {
-	tests := []struct {
-		args       []string
-		wantConfig string
-		wantCSV    string
-		wantErr    string // substring of the printed output; "" means success
+	for _, tt := range []struct {
+		args []string
+		want options
 	}{
-		{nil, "config.yaml", "", ""},
-		{[]string{"--config", "/etc/metrics_proxy.yaml"}, "/etc/metrics_proxy.yaml", "", ""},
-		{[]string{"--config=conf/ollama.yaml", "--csv", "stats.csv"}, "conf/ollama.yaml", "stats.csv", ""},
-		{[]string{"-config", "x.yaml"}, "x.yaml", "", ""},
-		{[]string{"--config"}, "", "", "flag needs an argument"},
-		{[]string{"--config="}, "", "", "must not be empty"},
-		{[]string{"ollama.yaml"}, "", "", `unexpected argument "ollama.yaml"`},
-		{[]string{"--conf", "x.yaml"}, "", "", "flag provided but not defined"},
+		{nil, options{configPath: "config.yaml"}},
+		{[]string{"--config", "/etc/metrics_proxy.yaml"}, options{configPath: "/etc/metrics_proxy.yaml"}},
+		{[]string{"--config=conf/ollama.yaml", "--csv", "stats.csv"}, options{configPath: "conf/ollama.yaml", csvPath: "stats.csv"}},
+		{[]string{"-config", "x.yaml"}, options{configPath: "x.yaml"}},
+		{[]string{"--version"}, options{configPath: "config.yaml", version: true}},
+	} {
+		o, err := parseFlags(tt.args, io.Discard)
+		if err != nil || o != tt.want {
+			t.Errorf("%q: got %+v, %v; want %+v", tt.args, o, err, tt.want)
+		}
 	}
-	for _, tt := range tests {
+}
+
+func TestParseFlagsErrors(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		want string // in the printed output
+	}{
+		{[]string{"--config"}, "flag needs an argument"},
+		{[]string{"--config="}, "must not be empty"},
+		{[]string{"ollama.yaml"}, `unexpected argument "ollama.yaml"`},
+		{[]string{"--conf", "x.yaml"}, "flag provided but not defined"},
+	} {
 		var output bytes.Buffer
-		o, err := parseFlags(tt.args, &output)
-		if tt.wantErr == "" {
-			if err != nil || o.configPath != tt.wantConfig || o.csvPath != tt.wantCSV {
-				t.Errorf("%q: got %+v, %v; want config %q, csv %q", tt.args, o, err, tt.wantConfig, tt.wantCSV)
-			}
-			continue
+		if _, err := parseFlags(tt.args, &output); err == nil {
+			t.Errorf("%q: no error", tt.args)
 		}
-		if err == nil || !strings.Contains(output.String(), tt.wantErr) {
-			t.Errorf("%q: err %v, output %q; want an error mentioning %q", tt.args, err, output.String(), tt.wantErr)
+		if !strings.Contains(output.String(), tt.want) {
+			t.Errorf("%q: output %q, want it to mention %q", tt.args, output.String(), tt.want)
 		}
 	}
+}
 
-	if o, err := parseFlags([]string{"--version"}, io.Discard); err != nil || !o.version {
-		t.Errorf("--version: got %+v, %v; want version set", o, err)
-	}
-
+func TestParseFlagsHelp(t *testing.T) {
 	var output bytes.Buffer
 	if _, err := parseFlags([]string{"--help"}, &output); !errors.Is(err, flag.ErrHelp) {
 		t.Errorf("--help: err = %v, want flag.ErrHelp", err)
 	}
-	if help := output.String(); !strings.Contains(help, "--config file") || !strings.Contains(help, `(default "config.yaml")`) || !strings.Contains(help, "--csv file") || !strings.Contains(help, "--version") {
-		t.Errorf("help output missing flags or default:\n%s", help)
-	}
+	checkContains(t, output.String(), "--config file", `(default "config.yaml")`, "--csv file", "--version")
 }
 
 func TestLoadConfigFromPath(t *testing.T) {
@@ -220,7 +236,7 @@ func TestLoadConfigFromPath(t *testing.T) {
 	if err := loadConfig(good); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Server.Host != "192.0.2.10" || cfg.Server.Port != 11434 || cfg.ProxyPort != 11436 {
+	if cfg.Server != (ServerConfig{Host: "192.0.2.10", Port: 11434}) || cfg.ProxyPort != 11436 {
 		t.Errorf("cfg = %+v, want upstream 192.0.2.10:11434 and default port", cfg)
 	}
 

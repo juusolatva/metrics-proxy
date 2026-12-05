@@ -91,7 +91,7 @@ func checkFixture(t *testing.T, tt fixtureCase) {
 			t.Errorf("%s (chunk %d): got %+v, want model=%q tokens=%d+%d tps=%v ttft=%v",
 				tt.file, chunkSize, got, tt.model, tt.in, tt.out, tt.tps, tt.ttft)
 		}
-		if d.invalid != 0 || d.oversized != 0 {
+		if d.counts() != (diagCounts{documents: d.documents}) {
 			t.Errorf("%s (chunk %d): diag %+v, want every document parsed", tt.file, chunkSize, d)
 		}
 	}
@@ -167,7 +167,7 @@ func TestCaptureOversizedInChunks(t *testing.T) {
 			"data: " + half + "\ndata: " + half + "\ndata: " + half + half + "\n\n" + next, MetricsData{ModelName: "m", TotalTokens: 4}, 1},
 	} {
 		got, d := parseInChunks(t, tt.contentType, []byte(tt.body), 1<<20)
-		if got != tt.want || d.oversized != 1 || d.documents != tt.documents || d.invalid != 0 {
+		if got != tt.want || d.counts() != (diagCounts{documents: tt.documents, oversized: 1}) {
 			t.Errorf("%s: got %+v, diag %+v; want %+v, 1 oversized, %d document(s)", tt.name, got, d, tt.want, tt.documents)
 		}
 	}
@@ -185,7 +185,7 @@ func TestSSEEventSizeLimit(t *testing.T) {
 		pad := strings.Repeat(" ", maxCaptureBytes-len(head)-1-len(tail)+tt.extra)
 		body := "data: " + head + pad + "\ndata: " + tail + "\n\n" + next
 		got, d := parseInChunks(t, "text/event-stream", []byte(body), 1<<20)
-		if got.ModelName != "after" || d.documents != tt.documents || d.oversized != tt.oversized || d.invalid != 0 {
+		if got.ModelName != "after" || d.counts() != (diagCounts{documents: tt.documents, oversized: tt.oversized}) {
 			t.Errorf("event of limit+%d bytes: model %q, diag %+v; want %d document(s), %d oversized",
 				tt.extra, got.ModelName, d, tt.documents, tt.oversized)
 		}
@@ -195,28 +195,32 @@ func TestSSEEventSizeLimit(t *testing.T) {
 // A line may hold maxCaptureBytes bytes plus the "\r" of a CRLF ending.
 func TestLineSizeLimitCRLF(t *testing.T) {
 	const head = `{"model":"m"`
+	parsed, skipped := diagCounts{documents: 1}, diagCounts{oversized: 1}
 	for _, tt := range []struct {
-		name, ending                string
-		extra, documents, oversized int
+		name, ending string
+		extra        int
+		want         diagCounts
 	}{
-		{"CRLF line at the limit", "\r\n", 0, 1, 0},
-		{"CRLF line over the limit", "\r\n", 1, 0, 1},
-		{"LF line at the limit", "\n", 0, 1, 0},
-		{"LF line over the limit", "\n", 1, 0, 1},
-		{"unterminated line over the limit", "", 1, 0, 1},
+		{"CRLF line at the limit", "\r\n", 0, parsed},
+		{"CRLF line over the limit", "\r\n", 1, skipped},
+		{"LF line at the limit", "\n", 0, parsed},
+		{"LF line over the limit", "\n", 1, skipped},
+		{"unterminated line over the limit", "", 1, skipped},
 	} {
 		line := head + strings.Repeat(" ", maxCaptureBytes-len(head)-1+tt.extra) + "}"
 		_, d := parseInChunks(t, "application/x-ndjson", []byte(line+tt.ending), 1<<20)
-		if d.documents != tt.documents || d.oversized != tt.oversized || d.invalid != 0 {
-			t.Errorf("%s: diag %+v, want %d document(s), %d oversized", tt.name, d, tt.documents, tt.oversized)
+		if d.counts() != tt.want {
+			t.Errorf("%s: diag %+v, want %+v", tt.name, d, tt.want)
 		}
 	}
+}
 
-	// The rest of an oversized line, arriving in later writes, is skipped
-	// too, and the next line counts.
+// The rest of an oversized line, arriving in later writes, is skipped too,
+// and the next line counts.
+func TestOversizedLineAcrossWrites(t *testing.T) {
 	body := strings.Repeat("x", 2*maxCaptureBytes) + "\n" + `{"model":"next"}` + "\n"
 	got, d := parseInChunks(t, "application/x-ndjson", []byte(body), 1<<20)
-	if got.ModelName != "next" || d.documents != 1 || d.oversized != 1 || d.invalid != 0 {
+	if got.ModelName != "next" || d.counts() != (diagCounts{documents: 1, oversized: 1}) {
 		t.Errorf("line of twice the limit: model %q, diag %+v; want the next line only, 1 oversized", got.ModelName, d)
 	}
 }
