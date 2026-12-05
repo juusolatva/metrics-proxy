@@ -91,10 +91,17 @@ func TestCSVNeutralizesUntrustedText(t *testing.T) {
 	}
 	rows := readCSV(t, path)
 	for i, tt := range values {
-		for _, column := range []int{1, 2, 4} {
-			if got := rows[i+1][column]; got != tt.want {
-				t.Errorf("input %q, column %d: got %q, want %q", tt.raw, column, got, tt.want)
-			}
+		// method, path and model
+		checkRow(t, rows[i+1], map[int]string{1: tt.want, 2: tt.want, 4: tt.want})
+	}
+}
+
+// checkRow checks the cells of a CSV row given by column index.
+func checkRow(t *testing.T, row []string, want map[int]string) {
+	t.Helper()
+	for column, w := range want {
+		if column >= len(row) || row[column] != w {
+			t.Errorf("row %q: column %d, want %q", row, column, w)
 		}
 	}
 }
@@ -117,13 +124,7 @@ func checkProxyCSVFormula(t *testing.T, field string) {
 		w.Write(body)
 	}))
 	srv, _ := startProxy(t, target)
-	path := filepath.Join(t.TempDir(), "stats.csv")
-	rec, err := openCSVLog(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { rec.Close() })
-	csvLog = rec
+	path := useCSVLog(t)
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
@@ -152,32 +153,19 @@ func TestProxyWritesQueriesToCSV(t *testing.T) {
 		io.WriteString(w, chatCompletionJSON)
 	}))
 	srv, _ := startProxy(t, target)
-	path := filepath.Join(t.TempDir(), "stats.csv")
-	rec, err := openCSVLog(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { rec.Close() })
-	csvLog = rec
+	path := useCSVLog(t)
 
-	for _, p := range []string{"/v1/models", "/v1/chat/completions"} {
-		resp, err := http.Post(srv.URL+p, "application/json", strings.NewReader(`{}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		readAll(t, resp.Body)
-		resp.Body.Close()
-	}
+	postAndDrain(t, srv.URL+"/v1/models")
+	postAndDrain(t, srv.URL+"/v1/chat/completions")
 	// QueryCount can advance before the CSV row is flushed.
 	rows := waitForCSVRows(t, path, 2)
 	if len(rows) != 2 {
 		t.Fatalf("want header + 1 query row (models request not written), got %q", rows)
 	}
 	// Non-streamed OpenAI response without a reported rate: TPS is estimated.
-	row := rows[1]
-	if row[2] != "/v1/chat/completions" || row[4] != "qwen2.5-7b-instruct" || row[7] != "30" || row[9] != "true" || row[12] != "true" {
-		t.Errorf("unexpected row %q", row)
-	}
+	checkRow(t, rows[1], map[int]string{
+		2: "/v1/chat/completions", 4: "qwen2.5-7b-instruct", 7: "30", 9: "true", 12: "true",
+	})
 }
 
 // csvText runs on three cells of every recorded query; text without ";"
@@ -327,10 +315,13 @@ func TestSetupCSVLogWithoutPath(t *testing.T) {
 	logs := &syncBuffer{}
 	out, csvLog = logs, nil
 	closeCSV, err := setupCSVLog("")
-	if err != nil || csvLog != nil || logs.String() != "" {
-		t.Errorf("setupCSVLog(\"\"): err %v, csvLog %v, output %q; want nothing opened", err, csvLog, logs)
+	if err != nil {
+		t.Fatal(err)
 	}
 	closeCSV()
+	if csvLog != nil || logs.String() != "" {
+		t.Errorf("setupCSVLog(\"\"): csvLog %v, output %q; want nothing opened", csvLog, logs)
+	}
 }
 
 // New CSV files are readable by their owner only; an existing file keeps
@@ -346,8 +337,8 @@ func TestCSVLogFileMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.Close()
-	if st, err := os.Stat(newPath); err != nil || st.Mode().Perm()&0o077 != 0 {
-		t.Errorf("new CSV file: mode %v, err %v; want no group or other access", st.Mode().Perm(), err)
+	if perm := filePerm(t, newPath); perm&0o077 != 0 {
+		t.Errorf("new CSV file: mode %v, want no group or other access", perm)
 	}
 
 	oldPath := filepath.Join(dir, "old.csv")
@@ -361,9 +352,19 @@ func TestCSVLogFileMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.Close()
-	if st, err := os.Stat(oldPath); err != nil || st.Mode().Perm() != 0o644 {
-		t.Errorf("existing CSV file: mode %v, err %v; want 0644 kept", st.Mode().Perm(), err)
+	if perm := filePerm(t, oldPath); perm != 0o644 {
+		t.Errorf("existing CSV file: mode %v, want 0644 kept", perm)
 	}
+}
+
+// filePerm returns the permission bits of the file at path.
+func filePerm(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Mode().Perm()
 }
 
 func TestOpenCSVLogErrors(t *testing.T) {

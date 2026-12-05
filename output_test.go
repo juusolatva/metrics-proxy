@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -86,10 +85,7 @@ func TestDebugLoggingOffByDefault(t *testing.T) {
 
 func TestDebugLogging(t *testing.T) {
 	target := startUpstream(t, http.HandlerFunc(debugTestUpstream))
-	tests := []struct {
-		path          string
-		want, notWant []string
-	}{
+	tests := []debugCase{
 		{"/v1/chat/completions", []string{
 			"POST /v1/chat/completions from 127.0.0.1:",
 			"upstream http://" + target.Host + "/v1/chat/completions -> 200 after",
@@ -115,7 +111,7 @@ func TestDebugLogging(t *testing.T) {
 		}, nil},
 	}
 	for _, tt := range tests {
-		t.Run(tt.path, func(t *testing.T) { checkDebugOutput(t, target, tt.path, tt.want, tt.notWant) })
+		t.Run(tt.path, func(t *testing.T) { checkDebugOutput(t, target, tt) })
 	}
 }
 
@@ -187,13 +183,20 @@ func TestUsageHint(t *testing.T) {
 	}
 }
 
+// debugCase is a request path and what its debug lines must and must not
+// contain.
+type debugCase struct {
+	path          string
+	want, notWant []string
+}
+
 // checkDebugOutput sends one request with logging.debug on and checks that
-// the debug lines contain want, not notWant, and share one request ID.
-func checkDebugOutput(t *testing.T, target *url.URL, path string, want, notWant []string) {
+// the debug lines contain tt.want, not tt.notWant, and share one request ID.
+func checkDebugOutput(t *testing.T, target *url.URL, tt debugCase) {
 	t.Helper()
 	srv, logs := startProxy(t, target)
 	cfg.Logging.Debug = true
-	postAndDrain(t, srv.URL+path)
+	postAndDrain(t, srv.URL+tt.path)
 	// The status or [Proxy] line comes after all debug lines of the request.
 	waitFor(t, "the request to be recorded", func() bool {
 		got := logs.String()
@@ -201,16 +204,8 @@ func checkDebugOutput(t *testing.T, target *url.URL, path string, want, notWant 
 	})
 
 	got := logs.String()
-	for _, w := range want {
-		if !strings.Contains(got, w) {
-			t.Errorf("debug output missing %q:\n%s", w, got)
-		}
-	}
-	for _, w := range notWant {
-		if strings.Contains(got, w) {
-			t.Errorf("debug output contains %q:\n%s", w, got)
-		}
-	}
+	checkContains(t, got, tt.want...)
+	checkLacks(t, got, tt.notWant...)
 	if ids := debugRequestIDs(got); len(ids) != 1 {
 		t.Errorf("want one request ID across debug lines, got %v", ids)
 	}
@@ -408,16 +403,13 @@ func checkEscapedLogs(t *testing.T, logs *syncBuffer, wantLines int, want ...str
 // without escaping the whole name first.
 func TestEscapeTruncatedBoundedWork(t *testing.T) {
 	name := strings.Repeat("\x7f", maxCaptureBytes)
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	got := escapeTruncated(name, 30)
-	runtime.ReadMemStats(&after)
+	var got string
+	alloc := allocatedDuring(func() { got = escapeTruncated(name, 30) })
 	if want := strings.Repeat(`\x7f`, 6) + "..."; got != want {
 		t.Errorf("escapeTruncated = %q, want %q", got, want)
 	}
 	// Escaping the whole name first took 64 MiB plus a copy.
-	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 64<<10 {
+	if alloc > 64<<10 {
 		t.Errorf("allocated %d KiB for a 30-rune preview", alloc>>10)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -382,4 +383,55 @@ func postAndDrain(t *testing.T, url string) {
 	}
 	defer resp.Body.Close()
 	readAll(t, resp.Body)
+}
+
+// diagCounts are the document counts of a captureDiag, compared as one value.
+type diagCounts struct{ documents, invalid, oversized int }
+
+func (d captureDiag) counts() diagCounts {
+	return diagCounts{documents: d.documents, invalid: d.invalid, oversized: d.oversized}
+}
+
+// useCSVLog opens a new CSV file in t's temporary directory as csvLog and
+// returns its path. Call it after startProxy, which resets csvLog.
+func useCSVLog(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stats.csv")
+	rec, err := openCSVLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() }) // the test has checked what it needs
+	csvLog = rec
+	return path
+}
+
+// allocatedDuring returns the bytes allocated while f ran.
+func allocatedDuring(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// checkContains reports each of wants that text lacks.
+func checkContains(t *testing.T, text string, wants ...string) {
+	t.Helper()
+	for _, w := range wants {
+		if !strings.Contains(text, w) {
+			t.Errorf("missing %q in:\n%s", w, text)
+		}
+	}
+}
+
+// checkLacks reports each of unwanted that text contains.
+func checkLacks(t *testing.T, text string, unwanted ...string) {
+	t.Helper()
+	for _, u := range unwanted {
+		if strings.Contains(text, u) {
+			t.Errorf("unexpected %q in:\n%s", u, text)
+		}
+	}
 }

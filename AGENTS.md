@@ -67,6 +67,12 @@ go test -run '^$' -fuzz='^FuzzCaptureSplit$' -fuzztime=30s .   # one target per 
   `waitForCSVRows` (which treats a half-written row as "not yet"). Debug
   checks wait for the status or `[Proxy]` line, which follows a request's last
   `[DEBUG]` line.
+- Assertions: compare one `got` struct with a `want` value (print both with
+  `%+v`) rather than chaining `a != x || b != y || …`, which CodeScene
+  counts as a complex conditional. Shared helpers in `helpers_test.go`:
+  `checkContains`/`checkLacks` for log text, `captureDiag.counts()` for
+  document counts, `useCSVLog` for a CSV file in `t.TempDir()`,
+  `allocatedDuring` for allocation bounds.
 - Parser tests use the captures in `testdata/` (`readFixture()`) rather than
   hand-written JSON. `TestCaptureFixtures` feeds every capture whole and in
   1-byte chunks. New upstreams or endpoints need a new capture; see
