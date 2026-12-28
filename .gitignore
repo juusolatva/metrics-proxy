@@ -5,3 +5,8 @@ metrics_proxy.exe
 *.test
 *.test.exe
 coverage.out
+
+# OSV-Scanner results; CI refuses them if committed
+*old-results.json
+*new-results.json
+*.sarif

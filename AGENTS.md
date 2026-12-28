@@ -32,7 +32,7 @@ fuzz_test.go           # Fuzz targets
 config.yaml            # Default config, with comments for every setting
 testdata/              # Captured responses: lm_* (LM Studio), ol_* (Ollama)
 testdata/fuzz/         # Fuzz inputs that found bugs, replayed by go test
-.github/workflows/ci.yml, .github/dependabot.yml
+.github/workflows/ci.yml, .github/workflows/osv-scanner.yml, .github/dependabot.yml
 .golangci.yml, sonar-project.properties
 .gitattributes         # Keeps testdata/ byte-exact
 ```
@@ -153,6 +153,13 @@ Remove an item once done.
   fuzzes each target for 30 s on scheduled and manual runs only and uploads
   failing inputs. Only superseded pull request runs are canceled. Actions are
   pinned by commit SHA.
+- **OSV-Scanner** (`osv-scanner.yml`; pushes to `main`, pull requests, weekly,
+  manual): Google's reusable workflows check `go.mod` against the OSV
+  database. Full scans fail on any known vulnerability; pull request scans
+  only on ones they add. Results go to code scanning, except for forks and
+  Dependabot. Don't commit `*old-results.json`, `*new-results.json` or
+  `*.sarif`: `guard-osv-results` refuses them, since they could replace the
+  scan's baseline.
 - **Dependabot** updates Actions and Go modules weekly (7-day cooldown). It
   doesn't bump golangci-lint and govulncheck: change those by hand in
   `ci.yml`, this file and `README.md`.
