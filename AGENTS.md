@@ -155,7 +155,7 @@ Remove an item once done.
   pinned by commit SHA.
 - **OSV-Scanner** (`osv-scanner.yml`; pushes to `main`, pull requests, weekly,
   manual): Google's reusable workflows check `go.mod` against the OSV
-  database. Full scans fail on any known vulnerability, pull request scans
+  database. Full scans fail on any known vulnerability; pull request scans
   only on ones they add. Results go to code scanning, except for forks and
   Dependabot. Don't commit `*old-results.json`, `*new-results.json` or
   `*.sarif`: `guard-osv-results` refuses them, since they could replace the

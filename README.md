@@ -289,9 +289,9 @@ go test -run '^$' -fuzz='^FuzzCaptureSplit$' -fuzztime=30s .  # fuzz one target
 ```
 
 GitHub Actions runs these checks on pushes to `main`, pull requests, weekly
-and on demand, and OSV-Scanner checks the dependencies on the same events.
-[AGENTS.md](AGENTS.md) describes the architecture and how to
-maintain the code, [TESTING.md](TESTING.md) the manual tests, and
+and on demand. OSV-Scanner also checks the dependencies on the same events.
+[AGENTS.md](AGENTS.md) describes the architecture and how to maintain the
+code, [TESTING.md](TESTING.md) the manual tests, and
 [SECURITY.md](SECURITY.md) how to report vulnerabilities.
 
 ## License
