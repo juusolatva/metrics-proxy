@@ -1,0 +1,66 @@
+name: OSV-Scanner
+
+# No merge_group trigger: the reusable PR workflow takes its baseline from
+# GITHUB_BASE_REF, which is unset for merge groups.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "40 5 * * 1" # weekly, after CI: new advisories without a push
+  workflow_dispatch:
+
+permissions: {}
+
+# As in ci.yml: only superseded pull request runs are canceled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scan-full:
+    name: Full scan
+    if: github.event_name != 'pull_request'
+    permissions:
+      actions: read # required by the SARIF upload
+      contents: read
+      security-events: write # upload results to code scanning
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+
+  # Fails only on vulnerabilities the pull request adds.
+  scan-pr:
+    name: PR diff scan
+    if: github.event_name == 'pull_request'
+    permissions:
+      actions: read # required by the SARIF upload
+      contents: read
+      security-events: write # upload results to code scanning
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+    with:
+      # Pull requests from forks and Dependabot get a read-only token; their
+      # results stay in the job log and the workflow artifact.
+      upload-sarif: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]' }}
+
+  # The PR scan writes its baseline to old-results.json and then checks out the
+  # pull request over it, so a committed file of that name could hide new
+  # vulnerabilities. Not a `needs:` of scan-pr: a skipped check counts as passed.
+  guard-osv-results:
+    name: Guard OSV result files
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Refuse committed OSV result files
+        run: |
+          hits=$(git ls-files | grep -E '(old-results|new-results)\.json$|\.sarif$' || true)
+          if [ -n "$hits" ]; then
+            echo "::error::Reserved for OSV-Scanner results in CI, do not commit: ${hits//$'\n'/, }"
+            exit 1
+          fi
