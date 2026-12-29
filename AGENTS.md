@@ -178,6 +178,11 @@ Remove an item once done.
   SonarQube, so it can be stricter. Discard deliberately ignored errors
   explicitly with a reason (`_ = f() // why`) instead of `//nolint`; the one
   exception is `<-errc` in `serve()`, which keeps `//nolint:errcheck`.
+- **CodeScene** reviews pull requests and fails them when Code Health drops.
+  After changing code, run `code_health_review` (CodeScene MCP) on the changed
+  files. If Code Health drops, fix the issues, run the review again and
+  confirm the result with `code_health_score`. Before finishing, run
+  `pre_commit_code_health_safeguard` and only stop when it passes.
 - **CodeQL** runs as GitHub's default setup (no workflow file).
 
 ## 5. Architecture
