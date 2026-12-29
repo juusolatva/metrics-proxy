@@ -117,11 +117,23 @@ Host filtering does not stop direct clients using allowed hosts. Setting
 `allowed_hosts: ["*"]` disables that filter. The management endpoint list is
 not a guarantee that every operation of every upstream is restricted.
 
-Capture limits do not bound total connections or stream duration. Stalled
-transfers are ended, but long generations are supported, so there is no limit
-on the total time of a request: a client that keeps sending or reading a
-little can hold its connection. The number of concurrent requests is not
-limited either, since a few slow clients could then lock out the others.
-Upgraded connections (`forward_management: true`) have no stall limit.
-Traffic uses plain HTTP. These limitations are context for assessment, not
-blanket exclusions for denial of service or confidentiality findings.
+The following resource limits are deliberately absent. Their absence is an
+accepted risk, not a finding: the proxy is for local networks, and access is
+restricted with `proxy_host` or a firewall.
+
+- **Total request duration:** long generations are supported. Stalled
+  transfers are ended, but a client that keeps sending or reading a little
+  can hold its connection.
+- **Request body size:** bodies are streamed to the upstream, not buffered,
+  and large image prompts are legitimate.
+- **Concurrent requests and connections:** without client authentication, a
+  few slow clients could use up a global limit and lock out the others.
+- **Stalls on upgraded connections:** upgrades are refused unless
+  `forward_management: true` is set.
+
+Other denial of service remains reportable, such as a crash, memory or CPU
+use out of proportion to the input, or a way around the stall limit on
+ordinary HTTP transfers.
+
+Traffic uses plain HTTP. This is context for assessment, not a blanket
+exclusion for confidentiality findings.
