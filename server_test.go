@@ -297,6 +297,17 @@ func TestStalledUploadOfRefusedRequest(t *testing.T) {
 	checkContains(t, logs.String(), "Host \"evil.example\" not allowed")
 }
 
+// A client that waits for "100 Continue" before sending its body gets a refusal
+// at once: http.Server must not wait for the body.
+func TestRefusalOfWaitingUploadIsPrompt(t *testing.T) {
+	srv, _ := startStallProxy(t, http.NotFound, time.Minute)
+	conn := sendRaw(t, srv, "POST /v1/chat/completions HTTP/1.1\r\nHost: evil.example\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n")
+	answer := make([]byte, len("HTTP/1.1 403 "))
+	if _, err := io.ReadFull(conn, answer); err != nil || string(answer) != "HTTP/1.1 403 " {
+		t.Errorf("answer %q, error %v; want 403 at once", answer, err)
+	}
+}
+
 // An upload may take longer than the limit as long as data keeps coming.
 func TestSlowUploadNotLimited(t *testing.T) {
 	srv, logs := startStallProxy(t, func(w http.ResponseWriter, r *http.Request) {
