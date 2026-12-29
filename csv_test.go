@@ -108,13 +108,20 @@ func checkRow(t *testing.T, row []string, want map[int]string) {
 
 func TestProxyCSVNeutralizesModelAliases(t *testing.T) {
 	for _, field := range []string{"model", "model_instance_id"} {
-		t.Run(field, func(t *testing.T) { checkProxyCSVFormula(t, field) })
+		t.Run(field, func(t *testing.T) { checkProxyCSVModel(t, field, " \t=1+1", "' \t=1+1") })
 	}
 }
 
-func checkProxyCSVFormula(t *testing.T, field string) {
+// A long model name is cut in the CSV only: the client gets it whole.
+func TestProxyCSVCutsLongModel(t *testing.T) {
+	model := "=" + strings.Repeat("a;", maxCSVModelBytes)
+	checkProxyCSVModel(t, "model", model, "'"+model[:maxCSVModelBytes-3]+"...")
+}
+
+// checkProxyCSVModel sends a response with model in field through the proxy
+// and checks that the client gets it unchanged and the CSV model cell is want.
+func checkProxyCSVModel(t *testing.T, field, model, want string) {
 	t.Helper()
-	model := " \t=1+1"
 	body, err := json.Marshal(map[string]string{field: model})
 	if err != nil {
 		t.Fatal(err)
@@ -138,8 +145,8 @@ func checkProxyCSVFormula(t *testing.T, field string) {
 	if len(rows) != 2 {
 		t.Fatalf("want header + 1 row, got %q", rows)
 	}
-	if got := rows[1][4]; got != "'"+model {
-		t.Errorf("model cell = %q, want %q", got, "'"+model)
+	if got := rows[1][4]; got != want {
+		t.Errorf("model cell = %q, want %q", got, want)
 	}
 }
 
