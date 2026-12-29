@@ -205,19 +205,24 @@ func (c *clientTransfer) check(err error, what string) {
 type stallLimitedBody struct {
 	io.ReadCloser
 	client *clientTransfer
-	ended  bool
+	err    error // the error that ended the body, io.EOF included
 }
 
 func (b *stallLimitedBody) Read(p []byte) (int, error) {
-	// At the end of the body http.Server clears the deadline and starts
+	// The transport reads once more after the end of the body. If the response
+	// has started by then, http.Server has closed the body, and its error
+	// would make the transport cut off the response. So repeat the first error.
+	//
+	// Also, at the end of the body http.Server clears the deadline and starts
 	// watching for the client to disconnect. A deadline set after that would
 	// cancel the request while the response is still being generated.
-	if !b.ended {
-		b.client.renewRead()
+	if b.err != nil {
+		return 0, b.err
 	}
+	b.client.renewRead()
 	n, err := b.ReadCloser.Read(p)
 	if err != nil {
-		b.ended = true
+		b.err = err
 		b.client.check(err, "sent no request data")
 	}
 	return n, err

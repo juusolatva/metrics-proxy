@@ -270,6 +270,10 @@ configuration:
   has cleared it there and reads in the background to notice disconnects, so
   an expiring deadline would cancel the request mid-generation
   (`TestSlowGenerationNotLimited`).
+- Reads after the end of the request body repeat its error (`io.EOF`) without
+  reaching `http.Server`'s body, which is closed once the response has started.
+  The transport always reads once more, and any other error there makes it cut
+  off the response (`TestBodyReadAfterResponseStarted`).
 - The deadlines set before and after the handler cover what `http.Server` does
   itself: reading the rest of a refused request's body, and writing the end of
   the response. Hijacking clears them, so upgraded connections have no limit.
