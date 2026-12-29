@@ -308,6 +308,28 @@ func TestRefusalOfWaitingUploadIsPrompt(t *testing.T) {
 	}
 }
 
+// The transport reads a request body once more after its end, maybe after the
+// response has started and http.Server has closed the body. That read must
+// report the end again: any other error makes the transport cut off the response.
+func TestBodyReadAfterResponseStarted(t *testing.T) {
+	errc := make(chan error, 1)
+	srv := httptest.NewServer(limitClientStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)        // an error shows in the next read too
+		_ = http.NewResponseController(w).Flush() // starts the response
+		_, err := r.Body.Read(make([]byte, 1))
+		errc <- err
+	}), time.Minute))
+	t.Cleanup(srv.Close)
+	resp, err := http.Post(srv.URL, "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if err := <-errc; err != io.EOF {
+		t.Errorf("read after the end of the body: %v, want io.EOF", err)
+	}
+}
+
 // An upload may take longer than the limit as long as data keeps coming.
 func TestSlowUploadNotLimited(t *testing.T) {
 	srv, logs := startStallProxy(t, func(w http.ResponseWriter, r *http.Request) {
