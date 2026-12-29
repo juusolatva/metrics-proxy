@@ -108,13 +108,20 @@ func checkRow(t *testing.T, row []string, want map[int]string) {
 
 func TestProxyCSVNeutralizesModelAliases(t *testing.T) {
 	for _, field := range []string{"model", "model_instance_id"} {
-		t.Run(field, func(t *testing.T) { checkProxyCSVFormula(t, field) })
+		t.Run(field, func(t *testing.T) { checkProxyCSVModel(t, field, " \t=1+1", "' \t=1+1") })
 	}
 }
 
-func checkProxyCSVFormula(t *testing.T, field string) {
+// A long model name is cut in the CSV only: the client gets it whole.
+func TestProxyCSVCutsLongModel(t *testing.T) {
+	model := "=" + strings.Repeat("a;", maxCSVModelBytes)
+	checkProxyCSVModel(t, "model", model, "'"+model[:maxCSVModelBytes-3]+"...")
+}
+
+// checkProxyCSVModel sends a response with model in field through the proxy
+// and checks that the client gets it unchanged and the CSV model cell is want.
+func checkProxyCSVModel(t *testing.T, field, model, want string) {
 	t.Helper()
-	model := " \t=1+1"
 	body, err := json.Marshal(map[string]string{field: model})
 	if err != nil {
 		t.Fatal(err)
@@ -138,8 +145,8 @@ func checkProxyCSVFormula(t *testing.T, field string) {
 	if len(rows) != 2 {
 		t.Fatalf("want header + 1 row, got %q", rows)
 	}
-	if got := rows[1][4]; got != "'"+model {
-		t.Errorf("model cell = %q, want %q", got, "'"+model)
+	if got := rows[1][4]; got != want {
+		t.Errorf("model cell = %q, want %q", got, want)
 	}
 }
 
@@ -173,6 +180,43 @@ func TestProxyWritesQueriesToCSV(t *testing.T) {
 func TestCSVTextCleanTextNotCopied(t *testing.T) {
 	if allocs := testing.AllocsPerRun(100, func() { _ = csvText("/v1/chat/completions") }); allocs != 0 {
 		t.Errorf("csvText allocated %v times for text with nothing to protect", allocs)
+	}
+}
+
+// A model name is cut to maxCSVModelBytes between characters, before the
+// guards are added.
+func TestCSVModelLength(t *testing.T) {
+	const kept = maxCSVModelBytes - 3
+	for name, tt := range map[string]struct{ model, want string }{
+		"at the limit":       {strings.Repeat("a", maxCSVModelBytes), strings.Repeat("a", maxCSVModelBytes)},
+		"over the limit":     {strings.Repeat("a", maxCSVModelBytes+1), strings.Repeat("a", kept) + "..."},
+		"cut in a character": {strings.Repeat("a", kept-2) + "👩👩", strings.Repeat("a", kept-2) + "..."},
+		"invalid UTF-8":      {strings.Repeat("\x80", maxCSVModelBytes+1), "'" + strings.Repeat("\x80", kept-3) + "..."},
+		"formula":            {"=" + strings.Repeat("a", maxCSVModelBytes), "'=" + strings.Repeat("a", kept-1) + "..."},
+	} {
+		if got := csvModel(tt.model); got != tt.want {
+			t.Errorf("%s: csvModel = %d bytes ending in %q, want %d ending in %q",
+				name, len(got), got[len(got)-8:], len(tt.want), tt.want[len(tt.want)-8:])
+		}
+	}
+}
+
+// An upstream's model name full of ";" must not multiply memory use or fill
+// the disk: strings.Split took 16 bytes for each ";".
+func TestCSVSemicolonDenseModelBounded(t *testing.T) {
+	f := &fakeCSVFile{}
+	rec := &csvRecorder{f: f}
+	model := strings.Repeat(";", maxCaptureBytes-100)
+	var errs []error
+	if alloc := allocatedDuring(func() { errs = recordModels(rec, model) }); alloc > 1<<20 {
+		t.Errorf("recording a %d-byte model name allocated %d bytes", len(model), alloc)
+	}
+	if errs[0] != nil || f.Len() > 2*maxCSVModelBytes {
+		t.Errorf("record = %v, wrote %d bytes, want a short row", errs[0], f.Len())
+	}
+	// csvText on its own, as for a path: about one copy of the text.
+	if alloc := allocatedDuring(func() { _ = csvText(model) }); alloc > 2*maxCaptureBytes {
+		t.Errorf("csvText allocated %d bytes for %d bytes of text", alloc, len(model))
 	}
 }
 

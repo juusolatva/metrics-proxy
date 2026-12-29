@@ -135,16 +135,37 @@ func csvText(s string) string {
 		return s
 	}
 	var b strings.Builder
-	for i, part := range strings.Split(s, ";") {
-		if i > 0 {
+	b.Grow(len(s))
+	first := true
+	for part := range strings.SplitSeq(s, ";") { // no slice entry per ";"
+		if !first {
 			b.WriteByte(';')
 			if startsFormula(part) {
 				b.WriteByte('\'')
 			}
 		}
+		first = false
 		b.WriteString(part)
 	}
 	return b.String()
+}
+
+// maxCSVModelBytes bounds the model name in a CSV row. Real names are far
+// shorter, but an upstream can send one of up to maxCaptureBytes, which would
+// cost several times its size to encode and fill the disk row by row.
+const maxCSVModelBytes = 1 << 10
+
+// csvModel returns the model name s as a CSV cell: cut to maxCSVModelBytes,
+// ending in "...", if it is longer, and protected by csvText.
+func csvModel(s string) string {
+	if len(s) > maxCSVModelBytes {
+		cut := maxCSVModelBytes - len("...")
+		for i := 1; i < utf8.UTFMax && !utf8.RuneStart(s[cut]); i++ {
+			cut-- // keep the last character whole
+		}
+		s = s[:cut] + "..."
+	}
+	return csvText(s)
 }
 
 // startsFormula reports whether a spreadsheet could read s as a formula: s
@@ -183,7 +204,7 @@ func (r *csvRecorder) record(q queryRecord) error {
 		ttft = strconv.FormatFloat(data.TimeToFirstToken.Seconds(), 'f', 3, 64)
 	}
 	row := []string{
-		q.at.Format("2006-01-02T15:04:05.000Z07:00"), csvText(q.info.method), csvText(q.info.path), strconv.Itoa(q.status), csvText(data.ModelName),
+		q.at.Format("2006-01-02T15:04:05.000Z07:00"), csvText(q.info.method), csvText(q.info.path), strconv.Itoa(q.status), csvModel(data.ModelName),
 		optInt(data.PromptTokens), optInt(data.CompletionTokens), optInt(data.TotalTokens),
 		tps, strconv.FormatBool(data.TPSEstimated), ttft,
 		strconv.FormatFloat(data.Duration.Seconds(), 'f', 3, 64), strconv.FormatBool(q.complete),

@@ -85,7 +85,7 @@ go test -run '^$' -fuzz='^FuzzCaptureSplit$' -fuzztime=30s .   # one target per 
 - Keep the security checks (`hasPathTarget`, `allowedHost`, `hostName`,
   `hasDotDotSegment`, `cleanPath`, `isManagementEndpoint`, `offersUpgrade`,
   `rejectRequest`, `refuseManagement`, `escapeControls`, `csvText`,
-  `startsFormula`) and the captures and parsers at 100% coverage.
+  `csvModel`, `startsFormula`) and the captures and parsers at 100% coverage.
   Deliberately uncovered: `main()`, the signal-receiving branch of
   `setupSignalHandling` and the no-`requestInfo` branch in `meterResponse`.
 - Under WSL2, a connection to a closed loopback port can hang instead of being
@@ -360,7 +360,8 @@ info. New captures must implement `diag()` and `firstOutput()`.
   `debugf()` evaluates its arguments even when debug is off, so wrap calls
   that escape client text in `if cfg.Logging.Debug { … }`. CSV cells use
   `csvText()` against formula injection; keep it separate from terminal
-  escaping and CSV quoting.
+  escaping and CSV quoting. The model cell uses `csvModel()`, which first cuts
+  the name to `maxCSVModelBytes` (1 KiB).
 - **Config**: new options must be optional with defaults. Parsing is strict,
   so renaming or removing a key breaks files that use it; the project has a
   single user, so no aliases are needed, but note it in `README.md` and

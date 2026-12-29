@@ -83,7 +83,8 @@ integrity of terminal output and exported CSV data.
   wrapper hops, and 32 MiB cumulative JSON decoding per document. Malformed
   or oversized input must not cause a panic or bypass these bounds.
 - Untrusted text must not inject terminal controls or forged log lines.
-  CSV text cells must retain formula-injection protection.
+  CSV text cells must retain formula-injection protection, and model names
+  in CSV rows must stay bounded (1 KiB before protection).
 - Metrics and debug logging must not expose request or response bodies,
   query strings, or user information from request URLs.
 
