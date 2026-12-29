@@ -117,6 +117,7 @@ timestamp,method,path,status,model,prompt_tokens,completion_tokens,total_tokens,
   use `;` as list separator splits cells there. Otherwise text is written as
   received, control characters included, so view the file with `cat -v`
   rather than printing it raw.
+- Model names over 1 KiB are cut and end in `...`.
 - A new file is readable by its owner only on Linux and macOS (mode `0600`);
   on Windows it gets its folder's access rules.
 - If a row can't be written (e.g. Excel has the file locked), an
