@@ -156,8 +156,8 @@ func parseConfig(data []byte) (Config, error) {
 func (c Config) validate() error {
 	for _, check := range []func() error{
 		c.checkPorts,
-		func() error { return checkBareHost("proxy_host", "proxy_port", c.ProxyHost) },
-		func() error { return checkBareHost("server.host", "server.port", c.Server.Host) },
+		hostSetting{key: "proxy_host", portKey: "proxy_port", host: c.ProxyHost}.check,
+		hostSetting{key: "server.host", portKey: "server.port", host: c.Server.Host}.check,
 		func() error { return checkEach(c.APIEndpoints, checkAPIEndpoint) },
 		func() error { return checkEach(c.AllowedHosts, checkAllowedHost) },
 		c.checkHistoryPoints,
@@ -263,22 +263,28 @@ func notInHost(r rune) bool {
 	return strings.ContainsRune("/?#@", r) || unicode.IsSpace(r) || unicode.IsControl(r)
 }
 
-// checkBareHost checks that h, the setting key, is a bare host name or IP
-// address, as listenAddr and upstreamURL expect: net.JoinHostPort would turn
-// "http://localhost" into "[http://localhost]:1234". portKey names the setting
-// that holds the port. An empty h is left to the caller's default.
-func checkBareHost(key, portKey, h string) error {
-	if strings.Contains(h, "://") {
-		return fmt.Errorf("%s: %q: give the host name or IP address without a scheme (always http)", key, h)
+// hostSetting is a setting that holds a host, for its check.
+type hostSetting struct {
+	key     string // the setting's name
+	portKey string // the setting that holds the port
+	host    string // the setting's value
+}
+
+// check checks that the host is a bare host name or IP address, as listenAddr
+// and upstreamURL expect: net.JoinHostPort would turn "http://localhost" into
+// "[http://localhost]:1234". An empty host is accepted (it has a default).
+func (s hostSetting) check() error {
+	if strings.Contains(s.host, "://") {
+		return fmt.Errorf("%s: %q: give the host name or IP address without a scheme (always http)", s.key, s.host)
 	}
-	if hasPort(h) {
-		return fmt.Errorf("%s: %q: give the port in %s, not in the host", key, h, portKey)
+	if hasPort(s.host) {
+		return fmt.Errorf("%s: %q: give the port in %s, not in the host", s.key, s.host, s.portKey)
 	}
-	if strings.ContainsAny(h, "[]") {
-		return fmt.Errorf("%s: %q: write IPv6 addresses without brackets", key, h)
+	if strings.ContainsAny(s.host, "[]") {
+		return fmt.Errorf("%s: %q: write IPv6 addresses without brackets", s.key, s.host)
 	}
-	if strings.ContainsFunc(h, notInHost) {
-		return fmt.Errorf("%s: %q is not a host name or IP address", key, h)
+	if strings.ContainsFunc(s.host, notInHost) {
+		return fmt.Errorf("%s: %q is not a host name or IP address", s.key, s.host)
 	}
 	return nil
 }

@@ -365,6 +365,32 @@ func TestStalledReaderDisconnected(t *testing.T) {
 	waitForLog(t, logs, "[Proxy] GET /v1/models: client didn't read the response for 100ms, closing the connection\n")
 }
 
+// Hijacking (WebSocket) clears deadlines set before it, so upgraded
+// connections may be quiet for longer than the limit. The request body and the
+// 1xx response make sure that both deadlines are set.
+func TestHijackedConnectionNotLimited(t *testing.T) {
+	const idle = 50 * time.Millisecond
+	srv := httptest.NewServer(limitClientStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("Hijack() = %v", err)
+			return
+		}
+		defer conn.Close()
+		_, _ = io.CopyN(conn, rw, 4) // an error shows as a missing echo
+	}), idle))
+	t.Cleanup(srv.Close)
+	conn := sendRaw(t, srv, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n")
+	time.Sleep(4 * idle)
+	if _, err := io.WriteString(conn, "ping"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(conn); err != nil || !strings.HasSuffix(string(got), "\r\n\r\nping") {
+		t.Errorf("connection returned %q, %v; want the echo after the 103 response", got, err)
+	}
+}
+
 func TestRunProxyServesUntilStopped(t *testing.T) {
 	target, hits := startCountingUpstream(t)
 	startProxy(t, target)
