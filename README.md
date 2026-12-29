@@ -22,7 +22,8 @@ inspected for metrics.
 
 ## Requirements
 
-- Go 1.26 or newer
+- Go 1.26.12 or newer (earlier releases have known vulnerabilities in the
+  standard library)
 
 ## Usage
 

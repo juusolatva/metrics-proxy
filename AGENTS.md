@@ -7,7 +7,7 @@ security invariants in `SECURITY.md`.
 
 ## 1. Overview
 
-`metrics_proxy` is an HTTP reverse proxy in Go (1.26+) between LLM clients and
+`metrics_proxy` is an HTTP reverse proxy in Go (1.26.12+) between LLM clients and
 one local LLM server (LM Studio, Ollama or another OpenAI-compatible server).
 It forwards requests, inspects responses for inference metrics (model,
 tokens, tokens/s, time to first token, duration), keeps aggregates in memory,
@@ -146,8 +146,8 @@ Remove an item once done.
 
 - **CI** (`ci.yml`; pushes to `main`, pull requests, weekly, manual): gofmt,
   `go mod verify`, vet, `go test -race` with coverage and a 32-bit
-  (`GOARCH=386`) `go test` on the Go version from `go.mod` and on `stable`;
-  golangci-lint and govulncheck on `stable`. The
+  (`GOARCH=386`) `go test` and govulncheck on the Go version from `go.mod` and
+  on `stable`; golangci-lint on `stable`. The
   `stable` test job uploads coverage to SonarQube Cloud, except for forks and
   Dependabot (no `SONAR_TOKEN`) and scheduled/manual runs. The `fuzz` job
   fuzzes each target for 30 s on scheduled and manual runs only and uploads
@@ -367,9 +367,11 @@ info. New captures must implement `diag()` and `firstOutput()`.
   `config.yaml`.
 - **CSV**: files are appended to without checking the header, so add new
   columns only at the end and document the change.
-- **Go version**: don't use APIs newer than the `go.mod` directive. Bump only
-  when a feature is needed, to the oldest supported release: `go mod edit
-  -go=1.N`, `go fix ./...` (review it), then update §1 and `README.md`.
+- **Go version**: don't use APIs newer than the `go.mod` directive. Bump the
+  minor version only when a feature is needed, to the oldest supported
+  release: `go mod edit -go=1.N.P`, `go fix ./...` (review it), then update §1
+  and `README.md`. Bump the patch version when govulncheck reports standard
+  library vulnerabilities fixed in a later patch, and update the same places.
 - **Tests**: every fix or feature gets an `httptest`-based test.
 - **Git**: open a pull request from a branch rather than committing to `main`;
   don't commit build artifacts. Before committing a merge, run
