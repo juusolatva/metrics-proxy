@@ -101,7 +101,7 @@ func startProxy(t *testing.T, target *url.URL) (*httptest.Server, *syncBuffer) {
 	csvLog = nil
 	proxy = newReverseProxy(target)
 
-	srv := httptest.NewServer(http.HandlerFunc(handleRequest))
+	srv := httptest.NewServer(newServer().Handler)
 	t.Cleanup(srv.Close)
 	return srv, logs
 }

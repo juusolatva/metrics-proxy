@@ -76,7 +76,7 @@ func startServe(t *testing.T, target *url.URL, timeout time.Duration) *servedPro
 	}
 	go func() {
 		defer close(p.done)
-		p.err = serve(stopCtx, forceCtx, &http.Server{Handler: http.HandlerFunc(handleRequest)}, ln, timeout)
+		p.err = serve(stopCtx, forceCtx, newServer(), ln, timeout)
 	}()
 	t.Cleanup(func() {
 		stop()
@@ -216,6 +216,189 @@ func TestListenPortInUse(t *testing.T) {
 	if ln, err := listen(); err == nil {
 		ln.Close()
 		t.Errorf("listen() on port %d in use: want an error", cfg.ProxyPort)
+	}
+}
+
+// With proxy_host only that address is bound.
+func TestListenOnProxyHost(t *testing.T) {
+	startProxy(t, startUpstream(t, http.NotFoundHandler()))
+	cfg.ProxyHost, cfg.ProxyPort = "127.0.0.1", 0 // 0: any free port
+	ln, err := listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if ip := ln.Addr().(*net.TCPAddr).IP; !ip.Equal(net.IPv4(127, 0, 0, 1)) {
+		t.Errorf("listening on %v, want 127.0.0.1", ip)
+	}
+}
+
+// startStallProxy starts a proxy to upstream that allows clients to stall
+// for idle.
+func startStallProxy(t *testing.T, upstream http.HandlerFunc, idle time.Duration) (*httptest.Server, *syncBuffer) {
+	t.Helper()
+	_, logs := startProxy(t, startUpstream(t, upstream))
+	srv := httptest.NewServer(limitClientStalls(http.HandlerFunc(handleRequest), idle))
+	t.Cleanup(srv.Close)
+	return srv, logs
+}
+
+// sendRaw sends text on a new connection to srv. Reads from the connection
+// fail after 5 s, so a test of a stalled transfer can't hang.
+func sendRaw(t *testing.T, srv *httptest.Server, text string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second)) // a failure shows in the read
+	if _, err := io.WriteString(conn, text); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// waitDone fails the test if done isn't closed soon.
+func waitDone(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// A client that stops sending its request body is disconnected, which also
+// ends the upstream request.
+func TestStalledUploadDisconnected(t *testing.T) {
+	upstreamDone := make(chan struct{})
+	srv, logs := startStallProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		defer close(upstreamDone)
+		_, _ = io.Copy(io.Discard, r.Body) // fails when the proxy gives up
+	}, 100*time.Millisecond)
+	conn := sendRaw(t, srv, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{")
+	if _, err := io.ReadAll(conn); err != nil {
+		t.Errorf("reading until the proxy disconnects: %v", err)
+	}
+	waitDone(t, upstreamDone, "the upstream request to end")
+	checkContains(t, logs.String(), "[Proxy] POST /v1/chat/completions: client sent no request data for 100ms, closing the connection\n")
+}
+
+// http.Server reads the rest of a body that the proxy refused to read, so
+// refused requests need the limit too. The answer may be lost, since the limit
+// for writing it runs at the same time.
+func TestStalledUploadOfRefusedRequest(t *testing.T) {
+	srv, logs := startStallProxy(t, http.NotFound, 100*time.Millisecond)
+	conn := sendRaw(t, srv, "POST /v1/chat/completions HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 100\r\n\r\n{")
+	if _, err := io.ReadAll(conn); err != nil {
+		t.Errorf("reading until the proxy disconnects: %v", err)
+	}
+	checkContains(t, logs.String(), "Host \"evil.example\" not allowed")
+}
+
+// A client that waits for "100 Continue" before sending its body gets a refusal
+// at once: http.Server must not wait for the body.
+func TestRefusalOfWaitingUploadIsPrompt(t *testing.T) {
+	srv, _ := startStallProxy(t, http.NotFound, time.Minute)
+	conn := sendRaw(t, srv, "POST /v1/chat/completions HTTP/1.1\r\nHost: evil.example\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n")
+	answer := make([]byte, len("HTTP/1.1 403 "))
+	if _, err := io.ReadFull(conn, answer); err != nil || string(answer) != "HTTP/1.1 403 " {
+		t.Errorf("answer %q, error %v; want 403 at once", answer, err)
+	}
+}
+
+// An upload may take longer than the limit as long as data keeps coming.
+func TestSlowUploadNotLimited(t *testing.T) {
+	srv, logs := startStallProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body) // an error shows as a short echo
+	}, 500*time.Millisecond)
+	body, w := io.Pipe()
+	go func() {
+		defer w.Close()
+		for range 12 {
+			_, _ = io.WriteString(w, "x") // an error shows as a short echo
+			time.Sleep(60 * time.Millisecond)
+		}
+	}()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "text/plain", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := readAll(t, resp.Body); got != strings.Repeat("x", 12) {
+		t.Errorf("echoed body = %q, want 12 bytes", got)
+	}
+	checkLacks(t, logs.String(), "closing the connection")
+}
+
+// The limit counts only time spent waiting for the client: a generation may
+// pause for longer before, during and at the end of the response.
+func TestSlowGenerationNotLimited(t *testing.T) {
+	const idle = 50 * time.Millisecond
+	srv, logs := startStallProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, part := range []string{streamFirst, streamRest} {
+			time.Sleep(3 * idle)
+			_, _ = io.WriteString(w, part) // an error shows as a short stream
+			_ = http.NewResponseController(w).Flush()
+		}
+		time.Sleep(3 * idle)
+	}, idle)
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := readAll(t, resp.Body); got != streamFirst+streamRest {
+		t.Errorf("stream = %q, want it whole", got)
+	}
+	waitForQueries(t, 1)
+	checkLacks(t, logs.String(), "closing the connection", "incomplete")
+}
+
+// A client that stops reading a response is disconnected once the buffers on
+// the way are full, which also ends the upstream request.
+func TestStalledReaderDisconnected(t *testing.T) {
+	upstreamDone := make(chan struct{})
+	srv, logs := startStallProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		defer close(upstreamDone)
+		chunk := make([]byte, 64<<10)
+		for r.Context().Err() == nil {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}, 100*time.Millisecond)
+	sendRaw(t, srv, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n") // never read
+	waitDone(t, upstreamDone, "the upstream request to end")
+	waitForLog(t, logs, "[Proxy] GET /v1/models: client didn't read the response for 100ms, closing the connection\n")
+}
+
+// Hijacking (WebSocket) clears deadlines set before it, so upgraded
+// connections may be quiet for longer than the limit. The request body and the
+// 1xx response make sure that both deadlines are set.
+func TestHijackedConnectionNotLimited(t *testing.T) {
+	const idle = 50 * time.Millisecond
+	srv := httptest.NewServer(limitClientStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("Hijack() = %v", err)
+			return
+		}
+		defer conn.Close()
+		_, _ = io.CopyN(conn, rw, 4) // an error shows as a missing echo
+	}), idle))
+	t.Cleanup(srv.Close)
+	conn := sendRaw(t, srv, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n")
+	time.Sleep(4 * idle)
+	if _, err := io.WriteString(conn, "ping"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(conn); err != nil || !strings.HasSuffix(string(got), "\r\n\r\nping") {
+		t.Errorf("connection returned %q, %v; want the echo after the 103 response", got, err)
 	}
 }
 
