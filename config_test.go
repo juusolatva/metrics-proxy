@@ -61,6 +61,9 @@ func TestParseConfigValidates(t *testing.T) {
 		{"proxy_port: -1\n", "proxy_port: -1 is not a port number"},
 		{"proxy_port: 70000\n", "proxy_port: 70000 is not a port number"},
 		{"server:\n  port: 65536\n", "server.port: 65536 is not a port number"},
+		{"proxy_host: \"http://127.0.0.1\"\n", "proxy_host: \"http://127.0.0.1\": give the host name or IP address without a scheme"},
+		{"proxy_host: \"127.0.0.1:11436\"\n", "give the port in proxy_port"},
+		{"proxy_host: \"[::1]\"\n", "without brackets"},
 		{"server:\n  host: \"http://localhost\"\n", "without a scheme"},
 		{"server:\n  host: \"localhost:1234\"\n", "give the port in server.port"},
 		{"server:\n  host: \"[::1]:1234\"\n", "give the port in server.port"},
@@ -98,6 +101,7 @@ func TestParseConfigValidates(t *testing.T) {
 	}
 	for _, data := range []string{
 		"proxy_port: 65535\nserver:\n  port: 1\n",
+		"proxy_host: \"\"\n", "proxy_host: 127.0.0.1\n", "proxy_host: \"::1\"\n", "proxy_host: localhost\n",
 		"server:\n  host: \"::1\"\n", "server:\n  host: \"192.168.1.20\"\n", "server:\n  host: \"gpu-box.lan\"\n",
 		"api_endpoints: [\"/\", \"/*\"]\n",
 		"api_endpoints: [\"/api/v1/*\", \"/v1\", \"/api/\", \"/V1/Chat\"]\n",
@@ -268,5 +272,19 @@ func TestParseConfigAllowedHosts(t *testing.T) {
 	}
 	if c, err := parseConfig(nil); err != nil || len(c.AllowedHosts) != 0 {
 		t.Errorf("default AllowedHosts = %q, %v; want none", c.AllowedHosts, err)
+	}
+}
+
+// Without proxy_host the proxy listens on all interfaces.
+func TestListenAddr(t *testing.T) {
+	for host, want := range map[string]struct{ addr, text string }{
+		"":          {":11436", "port 11436 (all interfaces)"},
+		"127.0.0.1": {"127.0.0.1:11436", "127.0.0.1:11436"},
+		"::1":       {"[::1]:11436", "[::1]:11436"},
+	} {
+		c := Config{ProxyHost: host, ProxyPort: 11436}
+		if addr, text := c.listenAddr(), c.listenText(); addr != want.addr || text != want.text {
+			t.Errorf("proxy_host %q: listenAddr() = %q, listenText() = %q, want %+v", host, addr, text, want)
+		}
 	}
 }

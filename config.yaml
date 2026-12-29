@@ -13,6 +13,11 @@
 # a second instance's 11435)
 proxy_port: 11436
 
+# Address the proxy listens on (default: empty, all network interfaces). The
+# proxy has no authentication, so if all clients run on this machine, set
+# "127.0.0.1" to keep other machines out. Host names are resolved at startup.
+# proxy_host: "127.0.0.1"
+
 # Upstream LLM server: LM Studio, Ollama or any OpenAI-compatible HTTP server.
 server:
   # Host and port of the server (default: localhost:1234, LM Studio's default).

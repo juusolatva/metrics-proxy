@@ -86,7 +86,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer closeCSV()
-	fmt.Fprintf(out, "Proxy listening on port %d\n", cfg.ProxyPort)
+	fmt.Fprintf(out, "Proxy listening on %s\n", cfg.listenText())
 	announceUpstream(stop, target)
 
 	if err := runProxy(stop, force, ln); err != nil {
@@ -99,8 +99,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 // debugConfig prints the build and the configuration in effect.
 func debugConfig() {
 	debugf("build: %s", versionString())
-	debugf("config: proxy_port=%d upstream=%s api_endpoints=%q forward_unmatched=%t forward_management=%t allowed_hosts=%q history_points=%d",
-		cfg.ProxyPort, net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port)), cfg.APIEndpoints, cfg.forwardsUnmatched(), cfg.ForwardManagement, cfg.AllowedHosts, cfg.Metrics.HistoryPoints)
+	debugf("config: proxy_host=%q proxy_port=%d upstream=%s api_endpoints=%q forward_unmatched=%t forward_management=%t allowed_hosts=%q history_points=%d",
+		cfg.ProxyHost, cfg.ProxyPort, net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port)), cfg.APIEndpoints, cfg.forwardsUnmatched(), cfg.ForwardManagement, cfg.AllowedHosts, cfg.Metrics.HistoryPoints)
 }
 
 // versionString describes this build: the module version that the go

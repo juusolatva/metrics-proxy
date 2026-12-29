@@ -19,6 +19,8 @@ import (
 
 // Config holds the proxy configuration
 type Config struct {
+	// ProxyHost is the address to listen on; empty means all interfaces.
+	ProxyHost    string       `yaml:"proxy_host"`
 	ProxyPort    int          `yaml:"proxy_port"`
 	Server       ServerConfig `yaml:"server"`
 	APIEndpoints []string     `yaml:"api_endpoints"`
@@ -154,7 +156,8 @@ func parseConfig(data []byte) (Config, error) {
 func (c Config) validate() error {
 	for _, check := range []func() error{
 		c.checkPorts,
-		func() error { return checkServerHost(c.Server.Host) },
+		func() error { return checkBareHost("proxy_host", "proxy_port", c.ProxyHost) },
+		func() error { return checkBareHost("server.host", "server.port", c.Server.Host) },
 		func() error { return checkEach(c.APIEndpoints, checkAPIEndpoint) },
 		func() error { return checkEach(c.AllowedHosts, checkAllowedHost) },
 		c.checkHistoryPoints,
@@ -260,21 +263,22 @@ func notInHost(r rune) bool {
 	return strings.ContainsRune("/?#@", r) || unicode.IsSpace(r) || unicode.IsControl(r)
 }
 
-// checkServerHost checks that h is a bare host name or IP address, as
-// upstreamURL expects: net.JoinHostPort would turn "http://localhost" into
-// "[http://localhost]:1234".
-func checkServerHost(h string) error {
+// checkBareHost checks that h, the setting key, is a bare host name or IP
+// address, as listenAddr and upstreamURL expect: net.JoinHostPort would turn
+// "http://localhost" into "[http://localhost]:1234". portKey names the setting
+// that holds the port. An empty h is left to the caller's default.
+func checkBareHost(key, portKey, h string) error {
 	if strings.Contains(h, "://") {
-		return fmt.Errorf("server.host: %q: give the host name or IP address without a scheme (the upstream is always http)", h)
+		return fmt.Errorf("%s: %q: give the host name or IP address without a scheme (always http)", key, h)
 	}
 	if hasPort(h) {
-		return fmt.Errorf("server.host: %q: give the port in server.port, not in the host", h)
+		return fmt.Errorf("%s: %q: give the port in %s, not in the host", key, h, portKey)
 	}
 	if strings.ContainsAny(h, "[]") {
-		return fmt.Errorf("server.host: %q: write IPv6 addresses without brackets", h)
+		return fmt.Errorf("%s: %q: write IPv6 addresses without brackets", key, h)
 	}
 	if strings.ContainsFunc(h, notInHost) {
-		return fmt.Errorf("server.host: %q is not a host name or IP address", h)
+		return fmt.Errorf("%s: %q is not a host name or IP address", key, h)
 	}
 	return nil
 }
@@ -301,6 +305,20 @@ func decodeConfig(data []byte) (Config, error) {
 		return c, fmt.Errorf("line %d: a second YAML document starts here; a config file holds one", next.Line)
 	}
 	return c, nil
+}
+
+// listenAddr returns the address the proxy listens on, as net.Listen takes it:
+// ":port", meaning all interfaces, without a proxy_host.
+func (c Config) listenAddr() string {
+	return net.JoinHostPort(c.ProxyHost, strconv.Itoa(c.ProxyPort))
+}
+
+// listenText describes listenAddr for the startup banner.
+func (c Config) listenText() string {
+	if c.ProxyHost == "" {
+		return fmt.Sprintf("port %d (all interfaces)", c.ProxyPort)
+	}
+	return c.listenAddr()
 }
 
 // upstreamURL returns the base URL of the configured upstream server.

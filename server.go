@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -124,11 +125,10 @@ func setupSignalHandling(onFirst, onSecond func()) (stop func()) {
 	})
 }
 
-// listen opens the proxy's listening socket on cfg.ProxyPort, on all
-// interfaces. It is a variable so tests can hand run a listener they hold
+// listen opens the proxy's listening socket on cfg.listenAddr(). It is a variable so tests can hand run a listener they hold
 // already, rather than a port another process could take before run binds it.
 var listen = func() (net.Listener, error) {
-	return net.Listen("tcp", fmt.Sprintf(":%d", cfg.ProxyPort))
+	return net.Listen("tcp", cfg.listenAddr())
 }
 
 // runProxy serves the proxy on ln until stop is done (see serve).
@@ -140,9 +140,9 @@ func runProxy(stop, force context.Context, ln net.Listener) error {
 // newServer returns the proxy's HTTP server.
 func newServer() *http.Server {
 	return &http.Server{
-		Handler: http.HandlerFunc(handleRequest),
-		// No ReadTimeout/WriteTimeout: generations can take minutes, and an
-		// expiring ReadTimeout cancels the request context mid-response.
+		Handler: limitClientStalls(http.HandlerFunc(handleRequest), clientIdleTimeout),
+		// No ReadTimeout/WriteTimeout: they bound whole requests, and
+		// generations can take minutes. limitClientStalls bounds stalls.
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// Clients get the same header limit as the upstream instead of Go's
@@ -150,6 +150,108 @@ func newServer() *http.Server {
 		MaxHeaderBytes: maxHeaderBytes,
 		ErrorLog:       errorLog,
 	}
+}
+
+// clientIdleTimeout bounds how long a client may stall a transfer: send
+// nothing while the proxy waits for its request body, or read so little of the
+// response that a write doesn't finish.
+const clientIdleTimeout = 60 * time.Second
+
+// limitClientStalls ends requests whose client stalls for idle, which would
+// otherwise hold the connection and the upstream request forever. Only time
+// spent waiting for the client counts: the deadlines are renewed before each
+// read and write, so slow generations and slow upstreams aren't limited.
+// Upgraded connections aren't either; hijacking clears the deadlines.
+func limitClientStalls(next http.Handler, idle time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := &clientTransfer{rc: http.NewResponseController(w), req: r, idle: idle}
+		if r.Body != nil && r.Body != http.NoBody {
+			// For a body the handler doesn't read: http.Server reads the rest
+			// of it itself before it answers.
+			c.renewRead()
+			r.Body = &stallLimitedBody{ReadCloser: r.Body, client: c}
+		}
+		// http.Server writes the end of the response after the handler returns,
+		// maybe long after the last write.
+		defer c.renewWrite()
+		next.ServeHTTP(&stallLimitedWriter{ResponseWriter: w, client: c}, r)
+	})
+}
+
+// clientTransfer holds the deadlines of one request's transfers.
+type clientTransfer struct {
+	rc     *http.ResponseController
+	req    *http.Request
+	idle   time.Duration
+	logged sync.Once
+}
+
+// The deadline errors are ignored: a connection that can't take one is
+// closed already, which the read or write itself reports.
+func (c *clientTransfer) renewRead()  { _ = c.rc.SetReadDeadline(time.Now().Add(c.idle)) }
+func (c *clientTransfer) renewWrite() { _ = c.rc.SetWriteDeadline(time.Now().Add(c.idle)) }
+
+// check logs err, once per request, if it means that the client stalled.
+func (c *clientTransfer) check(err error, what string) {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		c.logged.Do(func() {
+			fmt.Fprintf(out, "[Proxy] %s %s: client %s for %s, closing the connection\n",
+				c.req.Method, escapeControls(c.req.URL.Path), what, c.idle)
+		})
+	}
+}
+
+// stallLimitedBody is a request body whose reads wait at most the idle time.
+type stallLimitedBody struct {
+	io.ReadCloser
+	client *clientTransfer
+	ended  bool
+}
+
+func (b *stallLimitedBody) Read(p []byte) (int, error) {
+	// At the end of the body http.Server clears the deadline and starts
+	// watching for the client to disconnect. A deadline set after that would
+	// cancel the request while the response is still being generated.
+	if !b.ended {
+		b.client.renewRead()
+	}
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.ended = true
+		b.client.check(err, "sent no request data")
+	}
+	return n, err
+}
+
+// stallLimitedWriter is a ResponseWriter whose writes to the client take at
+// most the idle time each. http.ResponseController finds the methods it
+// doesn't have (Hijack) through Unwrap.
+type stallLimitedWriter struct {
+	http.ResponseWriter
+	client *clientTransfer
+}
+
+func (w *stallLimitedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// WriteHeader sends 1xx responses at once, so it needs a deadline too.
+func (w *stallLimitedWriter) WriteHeader(status int) {
+	w.client.renewWrite()
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *stallLimitedWriter) Write(p []byte) (int, error) {
+	w.client.renewWrite()
+	n, err := w.ResponseWriter.Write(p)
+	w.client.check(err, "didn't read the response")
+	return n, err
+}
+
+// FlushError is what http.ResponseController.Flush calls.
+func (w *stallLimitedWriter) FlushError() error {
+	w.client.renewWrite()
+	err := w.client.rc.Flush()
+	w.client.check(err, "didn't read the response")
+	return err
 }
 
 // serve runs server on ln until stop is done, then shuts it down gracefully:

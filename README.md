@@ -87,6 +87,9 @@ oversized headers, the client gets `502 Bad Gateway` and the proxy logs an
 `[ERROR]` line; errors Go's HTTP server and proxy report themselves (such as
 an upstream connection breaking mid-stream) are logged as `[ERROR]` lines
 too. Request headers over 64 KiB get `431 Request Header Fields Too Large`.
+A client that stalls for 60 seconds, sending nothing of an unfinished request
+body or not reading the response, is disconnected and logged as a `[Proxy]`
+line. Waiting for the server doesn't count, so slow generations are safe.
 Requests to the upstream ignore `HTTP_PROXY` and similar
 environment variables. Control characters, invalid UTF-8 and bidirectional text
 controls in paths, model names and error messages are printed as Go escapes
@@ -139,6 +142,7 @@ an empty file works for LM Studio on `localhost:1234`:
 
 ```yaml
 proxy_port: 11436         # port the proxy listens on
+proxy_host: ""            # address to listen on ("127.0.0.1": this machine only; empty: all interfaces)
 
 server:                   # upstream LLM server
   host: "localhost"
@@ -171,6 +175,7 @@ The config is checked strictly. Unknown keys, duplicate keys and a second
 YAML document are errors naming the line, e.g.
 `line 3: field histroy_points not found in type main.MetricsConfig`. Values
 that can't work are errors naming the setting, e.g. ports outside 1–65535, a
+`proxy_host` or
 `server.host` with a scheme or port, `api_endpoints` not starting with `/` or
 with `*` anywhere but at the end, malformed `allowed_hosts` entries, or a
 `history_points` below 1. Errors at startup (config, port in use, CSV file)
@@ -178,10 +183,11 @@ are printed to stderr and end the proxy with exit status 1.
 
 ### Management requests
 
-The proxy listens on all network interfaces and has no authentication: anyone
-who can reach `proxy_port` can use the server, even when the server itself
-only accepts connections from localhost. Restrict access with a firewall if
-needed.
+By default the proxy listens on all network interfaces, and it has no
+authentication: anyone who can reach `proxy_port` can use the server, even
+when the server itself only accepts connections from localhost. If all clients
+run on the same machine, set `proxy_host: "127.0.0.1"`; otherwise restrict
+access with a firewall if needed.
 
 With `forward_management: false` (the default), requests that manage the
 server are answered with `403 Forbidden` without forwarding, even when they

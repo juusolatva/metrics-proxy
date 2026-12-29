@@ -40,7 +40,8 @@ dependencies, and build and release workflows.
 The proxy forwards HTTP requests to an operator-configured LLM server,
 primarily LM Studio or Ollama, and records inference metrics. It is intended
 for use only on a local network, not for public internet deployment.
-It listens on all interfaces and provides no client authentication.
+It listens on all interfaces unless `proxy_host` is set, and provides no
+client authentication.
 Network access restrictions are the operator's responsibility.
 
 ## Threat Model and Trust Boundaries
@@ -82,6 +83,9 @@ integrity of terminal output and exported CSV data.
 - Metrics inspection must remain bounded: 16 MiB capture limits, eight
   wrapper hops, and 32 MiB cumulative JSON decoding per document. Malformed
   or oversized input must not cause a panic or bypass these bounds.
+- A client that stalls an HTTP transfer for 60 seconds, by sending nothing of
+  an unfinished request body or not reading the response, must be
+  disconnected and its upstream request ended.
 - Untrusted text must not inject terminal controls or forged log lines.
   CSV text cells must retain formula-injection protection, and model names
   in CSV rows must stay bounded (1 KiB before protection).
@@ -113,7 +117,11 @@ Host filtering does not stop direct clients using allowed hosts. Setting
 `allowed_hosts: ["*"]` disables that filter. The management endpoint list is
 not a guarantee that every operation of every upstream is restricted.
 
-Capture limits do not bound total connections or stream duration. Long
-generations are supported without request-body or response-write timeouts.
+Capture limits do not bound total connections or stream duration. Stalled
+transfers are ended, but long generations are supported, so there is no limit
+on the total time of a request: a client that keeps sending or reading a
+little can hold its connection. The number of concurrent requests is not
+limited either, since a few slow clients could then lock out the others.
+Upgraded connections (`forward_management: true`) have no stall limit.
 Traffic uses plain HTTP. These limitations are context for assessment, not
 blanket exclusions for denial of service or confidentiality findings.

@@ -136,11 +136,9 @@ Remove an item once done.
    `proxy_test.go` would go away. Update §1 and §5 with it.
 6. Optional: `BenchmarkSSECapture` with `b.Loop()` over
    `lm_v1_chat_stream.sse`, and a one-off mutation-testing run.
-7. To consider: a `proxy_host` setting (default all interfaces) to bind
-   only `127.0.0.1` when clients run on the same machine; and computing the
-   normalized `os.Hostname()` (trailing dot stripped like `hostName()`) and
-   the `api_endpoints`/`allowed_hosts` matchers once at startup instead of
-   per request.
+7. To consider: computing the normalized `os.Hostname()` (trailing dot
+   stripped like `hostName()`) and the `api_endpoints`/`allowed_hosts`
+   matchers once at startup instead of per request.
 
 ## 4. CI and tooling
 
@@ -206,16 +204,17 @@ shutdown like a second signal (tests use it).
    (graceful), the second `force`; a third uses Go's default handling. It runs
    before the probe below, so Ctrl+C can cancel that, and returns a function
    that `run` defers to release the signals.
-4. `listen()` binds the port before the banner, so a port in use fails early.
-   Then `setupCSVLog()` opens the CSV (append, `0600`, header if empty; no
-   `--csv` opens nothing), and `announceUpstream()` → `detectBackend(stop, …)`
+4. `listen()` binds `proxy_host` (default all interfaces) and the port before
+   the banner, so a port in use fails early. Then `setupCSVLog()` opens the
+   CSV (append, `0600`, header if empty; no `--csv` opens nothing), and `announceUpstream()` → `detectBackend(stop, …)`
    probes `/api/version`, `/api/v1/models`, `/v1/models` (2 s timeout, no
    redirects, checks for a known JSON key since LM Studio answers unknown
    paths with `200`). The probe only affects the banner.
 5. `runProxy()` → `serve()` with `newServer()`, which has only
    `ReadHeaderTimeout` and `IdleTimeout` (generations can take minutes),
    `MaxHeaderBytes` of 64 KiB (`maxHeaderBytes`, as for the upstream; more
-   gets `431`) and `errorLog`.
+   gets `431`) and `errorLog`. Its handler is `handleRequest` inside
+   `limitClientStalls()`, see "Client stalls".
 
 ### Request routing (`handleRequest`)
 
@@ -256,6 +255,19 @@ configuration:
   going to stderr through `log.Default()`.
 - `FlushInterval: -1` so streamed tokens reach the client at once.
 - `proxyError` logs `[ERROR]` and answers `502`.
+
+### Client stalls (`limitClientStalls`)
+
+- Renews a 60 s deadline (`clientIdleTimeout`) before each read of the request
+  body and each write or flush of the response, so only waiting for the client
+  counts. `ReadTimeout`/`WriteTimeout` would bound whole generations instead.
+- Never set a read deadline after the end of the request body: `http.Server`
+  has cleared it there and reads in the background to notice disconnects, so
+  an expiring deadline would cancel the request mid-generation
+  (`TestSlowGenerationNotLimited`).
+- The deadlines set before and after the handler cover what `http.Server` does
+  itself: reading the rest of a refused request's body, and writing the end of
+  the response. Hijacking clears them, so upgraded connections have no limit.
 
 ### Metering (`meterResponse`, `meteredBody`)
 

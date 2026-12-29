@@ -101,7 +101,7 @@ shows up on a real machine, most likely problems first.
 
 ### Network
 
-- [ ] **Firewall prompt:** the proxy listens on all interfaces, so Windows
+- [ ] **Firewall prompt:** the proxy listens on all interfaces by default, so Windows
   Firewall asks on first start. Clicking Cancel should still allow
   connections from the same machine.
 - [ ] **Reserved ports:** Hyper-V and WSL reserve port ranges; a port in one
