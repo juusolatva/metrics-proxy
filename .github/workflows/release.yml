@@ -99,11 +99,10 @@ jobs:
         run: |
           reported=$(unpacked/metrics_proxy --version)
           echo "$reported"
-          case $reported in
-            *modified*)
-              echo "::error::built from a modified checkout"
-              exit 1 ;;
-          esac
+          if [[ $reported == *modified* ]]; then
+            echo "::error::built from a modified checkout"
+            exit 1
+          fi
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             expected="metrics_proxy $GITHUB_REF_NAME (commit ${GITHUB_SHA:0:12}, "
             if [ "${reported:0:${#expected}}" != "$expected" ]; then
