@@ -32,7 +32,8 @@ fuzz_test.go           # Fuzz targets
 config.yaml            # Default config, with comments for every setting
 testdata/              # Captured responses: lm_* (LM Studio), ol_* (Ollama)
 testdata/fuzz/         # Fuzz inputs that found bugs, replayed by go test
-.github/workflows/ci.yml, .github/workflows/osv-scanner.yml, .github/dependabot.yml
+.github/workflows/     # ci.yml, osv-scanner.yml, release.yml
+.github/dependabot.yml
 .golangci.yml, sonar-project.properties
 .gitattributes         # Keeps testdata/ byte-exact
 ```
@@ -158,6 +159,8 @@ Remove an item once done.
   Dependabot. Don't commit `*old-results.json`, `*new-results.json` or
   `*.sarif`: `guard-osv-results` refuses them, since they could replace the
   scan's baseline.
+- **Release** (`release.yml`; `v*` tags, and without the release job on pull
+  requests that change it): see "Releases" below.
 - **Dependabot** updates Actions and Go modules weekly (7-day cooldown). It
   doesn't bump golangci-lint and govulncheck: change those by hand in
   `ci.yml`, this file and `README.md`.
@@ -182,6 +185,28 @@ Remove an item once done.
   confirm the result with `code_health_score`. Before finishing, run
   `pre_commit_code_health_safeguard` and only stop when it passes.
 - **CodeQL** runs as GitHub's default setup (no workflow file).
+
+### Releases
+
+Pushing a tag and publishing a release are public: do either only when the
+user asks. Tag a commit on `main` whose CI passed:
+`git tag -s vX.Y.Z -m vX.Y.Z origin/main && git push origin vX.Y.Z`.
+
+- `release.yml` builds on a native runner per target (Linux amd64 and arm64,
+  Windows amd64) with the latest stable Go and packages the binary with
+  `config.yaml`, `README.md` and `LICENSE` (tar.gz, zip on Windows). It checks
+  the unpacked package: `--version` must report the tag and commit, and the
+  proxy must start with the shipped config. It doesn't run the test suite.
+- The release job then drafts a release with the packages, one
+  `<package>.sha256` file each (never a combined `SHA256SUMS`), build
+  provenance attestations and generated notes. A tag with a suffix
+  (`v1.0.0-rc.1`) is marked as a prerelease. It holds write permissions, so
+  it must never run a built binary.
+- The tag must be signed with a key on the tagger's GitHub account, be on
+  `main` and be a full version. Go stamps the version from the tag, so v2 and
+  later first need a `/v2` module path in `go.mod`.
+- A failed run drafts nothing. Fix the cause and release the next version, or
+  delete the tag and tag again. Review a finished draft before publishing it.
 
 ## 5. Architecture
 

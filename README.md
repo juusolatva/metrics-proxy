@@ -20,15 +20,28 @@ Regular JSON responses and streamed responses (SSE and NDJSON) are both
 supported. Streams reach the client as they arrive; a bounded copy is
 inspected for metrics.
 
-## Requirements
+## Installing
 
-- Go 1.26.12 or newer (earlier releases have known vulnerabilities in the
-  standard library)
+[Releases](https://github.com/juusolatva/metrics-proxy/releases) have packages
+for Linux (`linux-amd64`, `linux-arm64`) and Windows (`windows-amd64`) with the
+binary, a default `config.yaml` and this README. Each package has its own
+`.sha256` file; check a download with:
+
+```bash
+sha256sum -c metrics_proxy-<version>-linux-amd64.tar.gz.sha256
+gh attestation verify metrics_proxy-<version>-linux-amd64.tar.gz --repo juusolatva/metrics-proxy
+```
+
+Building from source needs Go 1.26.12 or newer (earlier releases have known
+vulnerabilities in the standard library):
+
+```bash
+go build -o metrics_proxy .
+```
 
 ## Usage
 
 ```bash
-go build -o metrics_proxy .
 ./metrics_proxy                                   # reads ./config.yaml
 ./metrics_proxy --config ~/metrics_proxy/ollama.yaml
 ./metrics_proxy --help
@@ -281,7 +294,7 @@ Bodies, query strings and credentials in URLs are never logged.
 - **No client authentication**: queries can also load and unload models
   (see [Management requests](#management-requests)).
 - **Totals are in memory only**; use `--csv` to keep per-query statistics.
-- **Not yet tested on Windows**; see [TESTING.md](TESTING.md#windows-11).
+- **Barely tested on Windows**: releases only check that the proxy starts; see [TESTING.md](TESTING.md#windows-11).
 
 ## Development
 
