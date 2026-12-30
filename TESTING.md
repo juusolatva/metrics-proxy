@@ -46,7 +46,8 @@ The binary and tests cross-compile for Windows:
 GOOS=windows go build ./... && GOOS=windows go vet ./... && GOOS=windows go test -c -o /dev/null .
 ```
 
-Nothing has been run on Windows yet. The checks below cover behavior that only
+The release workflow starts the Windows binary and sends it one request;
+nothing else has been run on Windows yet. The checks below cover behavior that only
 shows up on a real machine, most likely problems first.
 
 ### Quick run

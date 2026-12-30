@@ -1,0 +1,229 @@
+name: Release
+
+# A signed version tag (vX.Y.Z) on main builds metrics_proxy for Linux (x86-64,
+# arm64) and Windows (x86-64), checks each package on its own platform and
+# drafts a GitHub release with the packages, a .sha256 file for each and build
+# provenance attestations. Nothing is public until the draft is published.
+# Pull requests that change this workflow run the builds and checks only.
+# See "Releases" in AGENTS.md.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-amd64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: windows-amd64, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the code
+    env:
+      TARGET: ${{ matrix.target }}
+      CGO_ENABLED: "0" # static, so the Linux binaries need no particular libc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The latest Go, for its standard library fixes. No cache: a release
+      # shouldn't contain build outputs from other runs.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Check that the runner is the target
+        run: |
+          host="$(go env GOOS)-$(go env GOARCH)"
+          if [ "$host" != "$TARGET" ]; then
+            echo "::error::the runner is $host, not $TARGET"
+            exit 1
+          fi
+
+      # Go stamps the version from the git tag and marks a changed checkout as
+      # modified, so nothing may be written to the checkout before the build.
+      - name: Build
+        run: |
+          go mod verify
+          mkdir package
+          go build -trimpath -ldflags='-s -w' -o "package/metrics_proxy$(go env GOEXE)" .
+          cp config.yaml README.md LICENSE package/
+
+      # tar keeps the executable bit, which artifact zips would drop.
+      - name: Package
+        run: |
+          label=dev
+          if [ "$GITHUB_REF_TYPE" = tag ]; then label=${GITHUB_REF_NAME#v}; fi
+          name="metrics_proxy-$label-$TARGET"
+          mkdir dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd package && 7z a "../dist/$name.zip" .)
+          else
+            tar -czf "dist/$name.tar.gz" -C package .
+          fi
+
+      # From here on, use only what a user gets from the package.
+      - name: Unpack
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x -ounpacked dist/*.zip
+          else
+            mkdir unpacked
+            tar -xzf dist/*.tar.gz -C unpacked
+          fi
+          ls -l unpacked
+
+      # Go only stamps tags that are valid versions for the module path, so
+      # this also refuses tags such as v1.0 and v2.0.0 (which needs a /v2 path).
+      - name: Check the version
+        run: |
+          reported=$(unpacked/metrics_proxy --version)
+          echo "$reported"
+          if [[ $reported == *modified* ]]; then
+            echo "::error::built from a modified checkout"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            expected="metrics_proxy $GITHUB_REF_NAME (commit ${GITHUB_SHA:0:12}, "
+            if [ "${reported:0:${#expected}}" != "$expected" ]; then
+              echo "::error::the binary doesn't report $GITHUB_REF_NAME at ${GITHUB_SHA:0:12}"
+              exit 1
+            fi
+          fi
+
+      # Refusing a management request needs the shipped config.yaml to load
+      # and the proxy to listen, but no upstream server.
+      - name: Start the proxy with the shipped config
+        run: |
+          cd unpacked
+          ./metrics_proxy > ../proxy.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; cat ../proxy.log' EXIT
+          status=$(curl -s -o response.txt -w '%{http_code}' --max-time 5 \
+            --retry 15 --retry-delay 1 --retry-all-errors \
+            -X DELETE http://127.0.0.1:11436/api/delete) || true
+          if [ "$status" != 403 ]; then
+            echo "::error::expected 403 for a management request, got $status"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: metrics_proxy-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # Can write to the repository and sign attestations, so it never runs a
+  # built binary.
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the draft release
+      id-token: write # sign the attestations
+      attestations: write # store the attestations
+      artifact-metadata: write # requested by actions/attest for storage records
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Require a verified signed tag on main
+        run: |
+          # The name goes into API paths unencoded.
+          if ! [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-suffix"
+            exit 1
+          fi
+          # Plain assignments, so a failed API call stops the step.
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" \
+            --jq '.object.type + " " + .object.sha')
+          read -r type sha <<< "$ref"
+          if [ "$type" != tag ]; then
+            echo "::error::$GITHUB_REF_NAME is a lightweight tag; push a signed one (git tag -s)"
+            exit 1
+          fi
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" \
+            --jq '.verification.reason + " " + .object.sha')
+          read -r reason target <<< "$tag"
+          if [ "$reason" != valid ]; then
+            echo "::error::$GITHUB_REF_NAME is not a verified signed tag ($reason)"
+            exit 1
+          fi
+          # The tag may have been replaced since this run started.
+          if [ "$target" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME now points to $target, but this run built $GITHUB_SHA"
+            exit 1
+          fi
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          case $status in
+            identical | behind) ;;
+            *)
+              echo "::error::$GITHUB_SHA is not on main ($status)"
+              exit 1 ;;
+          esac
+          echo "TAG_OBJECT=$sha" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: metrics_proxy-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check that every package is there
+        run: |
+          ls -l dist
+          count=$(find dist -type f | wc -l)
+          if [ "$count" -ne 3 ]; then
+            echo "::error::expected 3 packages, found $count"
+            exit 1
+          fi
+
+      # Before the checksums, so the glob matches only the packages.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/metrics_proxy-*
+
+      # One <package>.sha256 per package, in sha256sum -c format; no combined
+      # SHA256SUMS file.
+      - name: Checksums
+        run: |
+          cd dist
+          for package in metrics_proxy-*; do
+            sha256sum "$package" > "$package.sha256"
+            cat "$package.sha256"
+          done
+
+      - name: Create the draft release
+        run: |
+          # Tag objects are immutable: the same object is the tag checked above.
+          now=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)
+          if [ "$now" != "$TAG_OBJECT" ]; then
+            echo "::error::$GITHUB_REF_NAME changed after it was verified"
+            exit 1
+          fi
+          options=(--draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME")
+          if [[ $GITHUB_REF_NAME == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" "${options[@]}"
